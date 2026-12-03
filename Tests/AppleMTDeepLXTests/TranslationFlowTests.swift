@@ -3,6 +3,8 @@ import Testing
 
 @MainActor
 struct TranslationFlowTests {
+    private let german = "Das ist ein deutscher Satz. Er enthält mehrere Wörter für die Spracherkennung."
+
     @Test func sameLanguageRespectsToggleAndDefaultTarget() async throws {
         try await withRouter({ $0.defaultTargetCode = "DE" }) { store, router, engine in
             let input = #"{"text":"Hello world","source_lang":"EN","target_lang":"EN-US"}"#
@@ -46,6 +48,53 @@ struct TranslationFlowTests {
             #expect(different["target_lang"] as? String == "FR")
             let calls = await engine.calls
             #expect(calls == [.init(texts: ["Hello"], source: "EN", target: "FR")])
+        }
+    }
+
+    @Test func fallbackSourceDoesNotTriggerSameLanguagePassthrough() async throws {
+        #expect(SourceLanguageDetector.detect(german) == "DE")
+        try await withRouter({
+            $0.enabledLanguages = ["EN"]
+            $0.autoTargetRules = [AutoTargetRule(languages: ["EN"], allowAutoDetect: false, targetCode: "EN")]
+        }) { _, router, engine in
+            let explicitTarget = await post(router, #"{"text":"\#(german)","target_lang":"EN"}"#)
+            #expect(explicitTarget.status == 400)
+            let autoTarget = await post(router, #"{"text":"\#(german)","target_lang":"AUTO"}"#)
+            #expect(autoTarget.status == 400)
+
+            let english = "This sentence is written in English."
+            let detected = try await payload(router, #"{"text":"\#(english)","target_lang":"EN"}"#)
+            #expect(detected["data"] as? String == english)
+            #expect(detected["source_lang"] as? String == "EN")
+
+            let nonText = try await payload(router, #"{"text":"123 !","target_lang":"AUTO"}"#)
+            #expect(nonText["data"] as? String == "123 !")
+            #expect(nonText["target_lang"] as? String == "EN")
+            let calls = await engine.calls
+            #expect(calls == [.init(texts: [german], source: "EN", target: "EN")])
+        }
+    }
+
+    @Test func configuredFallbackStillSupportsTargetResolutionAndAForcedSourceCanPassThrough() async throws {
+        try await withRouter({
+            $0.enabledLanguages = ["EN", "FR"]
+            $0.defaultSourceCode = "EN"
+            $0.defaultTargetCode = "FR"
+            $0.autoTargetRules = [AutoTargetRule(languages: ["EN"], allowAutoDetect: false, targetCode: "FR")]
+        }) { store, router, engine in
+            let input = #"{"text":"\#(german)","target_lang":"EN"}"#
+            let fallback = try await payload(router, input)
+            #expect(fallback["target_lang"] as? String == "FR")
+            let autoTarget = try await payload(router, #"{"text":"\#(german)","target_lang":"AUTO"}"#)
+            #expect(autoTarget["target_lang"] as? String == "FR")
+
+            try store.update { $0.forceDefaultSource = true }
+            let forced = try await payload(router, input)
+            #expect(forced["data"] as? String == german)
+            #expect(forced["target_lang"] as? String == "EN")
+            let calls = await engine.calls
+            let expected = TranslationProbe.Call(texts: [german], source: "EN", target: "FR")
+            #expect(calls == [expected, expected])
         }
     }
 

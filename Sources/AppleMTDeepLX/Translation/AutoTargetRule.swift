@@ -5,8 +5,8 @@ import Foundation
 ///
 /// 条件模式（互斥）：
 /// - any：无条件命中（兜底）
-/// - languages：按“规则族键”匹配解析出的源语言；请求未提供 source_lang 时，
-///   仅当 allowAutoDetect 为 true 且自动检测成功时按检测码参与匹配
+/// - languages：按“规则族键”匹配显式、强制或回退的源语言；
+///   自动检测结果仅在 allowAutoDetect 为 true 时参与匹配
 /// - pattern：正则直接匹配请求 source_lang 的原始字符串（不做规范化解析），
 ///   source_lang 缺失/空时不参与匹配
 struct AutoTargetRule: Codable, Equatable, Identifiable, Sendable {
