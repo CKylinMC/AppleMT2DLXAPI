@@ -14,7 +14,7 @@
 
 ```
 ├── project.yml                      # XcodeGen 工程定义（单一事实来源，含版本号与 Sparkle 依赖）
-├── Makefile                         # generate / build / release / run / clean / bump
+├── Makefile                         # generate / build / test / release / run / clean / bump
 ├── bump                             # 版本管理命令入口（推荐，支持全部参数）
 ├── appcast.xml                      # Sparkle 更新源初始模板（正式内容由 release 分支维护）
 ├── scripts/
@@ -40,6 +40,7 @@
     ├── Translation/                 # 翻译引擎
     │   ├── LanguageCodes.swift      # DeepL 码 ↔ Locale.Language 映射与校验
     │   ├── LanguagePolicy.swift     # 语言策略：启用列表/默认语言/强制开关
+    │   ├── ChineseScript.swift     # Foundation/ICU 简繁转换
     │   ├── LanguageSupportProbe.swift    # 系统语言包安装状态探测（仅设置界面）
     │   ├── SourceLanguageDetector.swift  # NLLanguageRecognizer 源语言检测
     │   ├── TranslationEngineError.swift  # 带 HTTP 语义的错误类型
@@ -68,6 +69,7 @@
 ```bash
 brew install xcodegen          # 首次
 make build                     # = xcodegen generate + xcodebuild (Debug)
+make test                      # macOS 路由与语言策略回归（无需语言包）
 make release                   # Release 构建
 make run                       # 构建并启动应用
 make clean                     # 清理派生数据与工程文件
@@ -104,6 +106,10 @@ make clean                     # 清理派生数据与工程文件
   检测出的输入语言不可用 → 回退默认输入语言（未设置时保持存量 EN 回退）。
   设置界面的“未安装”标注为按参考语言对探测的启发式提示，运行时权威校验仍在
   `TranslationSessionPool.createSession`。
+- **直出与转换**：鉴权及请求校验沿用原规则。非文字项原样回填并排除在源语言检测之外；
+  全部为非文字时使用已指定或默认的源语言。剩余条目按请求级源语言处理，依次判断中文简繁转换、同语直出或入队翻译。
+  AUTO 选择首个匹配的跨语或简繁目标，首个同语直出目标留作兜底。
+  队列统计仅记录进入调度器的作业，纯直出和纯转换请求跳过调度器。
 - **设置向后兼容**：`AppSettings` 手写 `init(from:)`（extension），新字段
   `decodeIfPresent` + 默认值，旧版 `settings.v1` JSON 缺键不抛错；新增设置字段时
   必须同步扩展手写解码，否则 `SettingsStore` 会静默重置全部配置。
@@ -225,6 +231,9 @@ gh release delete vX.Y.Z --yes --cleanup-tag             # 删 Release 与资产
 
 ## 测试用例清单
 
+`make test` 使用替身翻译器验证三条路由的判定、批次回填和设置兼容。
+打开「设置 → 翻译」，在服务运行中切换两个开关，用例 15 和 19 可验证下一条请求即时生效；用例 20 验证跨语翻译与批次回填。
+
 服务启动后逐项执行（默认未开鉴权）：
 
 ```bash
@@ -295,9 +304,9 @@ curl -s $BASE/translate -H 'Content-Type: application/json' \
   -d '{"text":"Hello world","source_lang":"EN"}'                            # 200，目标为 ZH
 curl -s $BASE/v2/translate -d 'text=Hello&source_lang=EN'                   # form 同上
 
-# 15. 输出与输入相同（已设默认输出 ZH）
+# 15. 同语请求（已设默认输出 ZH）：默认返回原文，关闭同语原样返回后改为 ZH
 curl -s $BASE/translate -H 'Content-Type: application/json' \
-  -d '{"text":"Hello world","source_lang":"EN","target_lang":"EN"}'         # 200，目标改判为 ZH
+  -d '{"text":"Hello world","source_lang":"EN","target_lang":"EN"}'
 
 # 16. 启用列表（仅启用 ZH，其余禁用后）
 curl -s $BASE/translate -H 'Content-Type: application/json' \
@@ -313,6 +322,10 @@ curl -s $BASE/translate -H 'Content-Type: application/json' \
 curl -s $BASE/translate -H 'Content-Type: application/json' \
   -d '{"text":"Hello","target_lang":"DE"}'                                  # 响应 target_lang 为默认输出
 
-# 19. 存量兼容（恢复默认设置：全不勾选、默认语言未设置、开关关闭）
-# 用例 1–13 结果应与未启用本功能时逐字节一致（省略 target_lang 仍 400）
+# 19. 简繁转换（恢复默认语言与强制开关；开启「中文简繁转换」）
+curl -s $BASE/v1/translate -H 'Content-Type: application/json' \
+  -d '{"text":"繁體中文","source_lang":"ZH","target_lang":"ZH"}'            # 200，返回「繁体中文」
+
+# 20. 混合批次（源、目标为已安装的跨语语言对）：数字与符号保留原位，仅 Hello 翻译
+curl -s $BASE/v2/translate -d 'text=123&text=Hello&text=%21%21&source_lang=EN&target_lang=ZH'
 ```

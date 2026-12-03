@@ -113,8 +113,23 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
     private var translationSection: some View {
-        Section("翻译") {
+        Section("结果处理") {
+            Toggle("同语原样返回", isOn: binding(\.passthroughSameLanguage))
+                .help("源语言与目标语言相同时，保留原文。")
+            Toggle(isOn: binding(\.convertChineseScript)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("中文简繁转换")
+                    Text("中文到中文时，按目标切换简繁。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityLabel("中文简繁转换")
+            .accessibilityHint("中文到中文时，按目标切换简繁。")
+        }
+        Section("翻译队列") {
             Stepper("并发任务数：\(settings.maxConcurrency)", value: binding(\.maxConcurrency), in: 1...50)
             Stepper(
                 "翻译超时：\(Int(settings.timeoutSeconds)) 秒",
@@ -129,7 +144,7 @@ struct SettingsView: View {
     private var autoLangSection: some View {
         AutoRulesSection(
             settings: settings,
-            supportedCodes: supportedLanguageCodes,
+            supportedCodes: languageOptions(),
             topErrorText: autoRulesTopError,
             commitAction: { rules in
                 commit { $0.autoTargetRules = rules }
@@ -143,36 +158,35 @@ struct SettingsView: View {
     }
 
     private var languageSection: some View {
-        Section("语言") {
+        let enabledOptions = LanguageCodes.validTargetCodes.filter {
+            canSelectLanguage($0) || settings.enabledLanguages.contains($0)
+        }
+        return Section("语言") {
             Picker("默认输入语言", selection: defaultLanguageBinding(\.defaultSourceCode)) {
                 Text("未设置").tag(String?.none)
-                ForEach(supportedLanguageCodes, id: \.self) { code in
+                ForEach(languageOptions(current: settings.defaultSourceCode), id: \.self) { code in
                     Text("\(LanguageCodes.displayName(for: code))（\(code)）").tag(String?.some(code))
                 }
             }
             fieldError(.defaultSourceLanguage)
-            if defaultLanguageUnsupported(settings.defaultSourceCode) {
-                unsupportedDefaultHint("输入")
-            }
+            defaultLanguageSupportHint(settings.defaultSourceCode, direction: "输入")
             Picker("默认输出语言", selection: defaultLanguageBinding(\.defaultTargetCode)) {
                 Text("未设置").tag(String?.none)
-                ForEach(supportedLanguageCodes, id: \.self) { code in
+                ForEach(languageOptions(current: settings.defaultTargetCode), id: \.self) { code in
                     Text("\(LanguageCodes.displayName(for: code))（\(code)）").tag(String?.some(code))
                 }
             }
             fieldError(.defaultTargetLanguage)
-            if defaultLanguageUnsupported(settings.defaultTargetCode) {
-                unsupportedDefaultHint("输出")
-            }
+            defaultLanguageSupportHint(settings.defaultTargetCode, direction: "输出")
             Toggle("强制使用默认输入语言", isOn: binding(\.forceDefaultSource))
                 .disabled(settings.defaultSourceCode == nil)
             Toggle("强制使用默认输出语言", isOn: binding(\.forceDefaultTarget))
                 .disabled(settings.defaultTargetCode == nil)
 
-            DisclosureGroup("启用语言（已勾选 \(enabledLanguageCount)/\(supportedLanguageCodes.count)）") {
+            DisclosureGroup("启用语言（已勾选 \(enabledLanguageCount)/\(enabledOptions.count)）") {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
-                        ForEach(supportedLanguageCodes, id: \.self) { code in
+                        ForEach(enabledOptions, id: \.self) { code in
                             languageRow(code)
                         }
                     }
@@ -182,28 +196,35 @@ struct SettingsView: View {
             }
             fieldError(.defaultSourceLanguage, .defaultTargetLanguage)
 
-            Text("未勾选任何语言 = 全部启用；设置默认语言会自动勾选到启用列表。未指定输出语言或输出与输入相同时使用默认输出语言；自动检测的输入语言不可用时使用默认输入语言。")
+            Text("未勾选任何语言时全部启用，设置默认语言时自动勾选。省略目标时使用默认输出；检测不到可用源语言时使用默认输入。关闭同语原样返回后，同语请求可回退到不同的默认输出。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         }
     }
 
-    /// 可展示的语言：过滤系统不支持的语言（探测未完成时全部放行，避免异步竞态）。
-    private var supportedLanguageCodes: [String] {
-        LanguageCodes.validTargetCodes.filter { supportStatuses[$0] != .unsupported }
+    /// 保留已选项；开启本地简繁转换时，中文选项独立于系统翻译支持状态。
+    private func languageOptions(current: String? = nil) -> [String] {
+        LanguageCodes.validTargetCodes.filter { $0 == current || canSelectLanguage($0) }
     }
 
-    /// 当前默认语言是否被探测为系统不支持（探测属 UI 启发式，不进 validationIssues）。
-    private func defaultLanguageUnsupported(_ code: String?) -> Bool {
-        guard let code else { return false }
-        return supportStatuses[code] == .unsupported
+    private func canSelectLanguage(_ code: String) -> Bool {
+        supportStatuses[code] != .unsupported
+            || (settings.convertChineseScript && ChineseScript(languageCode: code) != nil)
     }
 
-    /// 默认语言不受支持的提示。
-    private func unsupportedDefaultHint(_ direction: String) -> some View {
-        Text("该语言不受系统支持，请更换默认\(direction)语言")
-            .font(.footnote)
-            .foregroundStyle(.red)
+    @ViewBuilder
+    private func defaultLanguageSupportHint(_ code: String?, direction: String) -> some View {
+        if let code, supportStatuses[code] == .unsupported {
+            if canSelectLanguage(code) {
+                Text("可用于简繁转换。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("该语言不受系统支持，请更换默认\(direction)语言")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+        }
     }
 
     /// 启用语言勾选行：本地化名 + 码 + 系统安装状态徽标。
@@ -219,8 +240,7 @@ struct SettingsView: View {
         .toggleStyle(.checkbox)
     }
 
-    /// 安装状态徽标：“未安装”为启发式提示（按参考语言对探测）；
-    /// 不受支持的语言已从列表过滤，不再展示。
+    /// 安装状态按参考语言对探测；本地简繁转换无需语言包。
     @ViewBuilder
     private func supportBadge(for code: String) -> some View {
         switch supportStatuses[code] {
@@ -228,6 +248,10 @@ struct SettingsView: View {
             Text("未安装")
                 .font(.caption2)
                 .foregroundStyle(.orange)
+        case .unsupported:
+            Text(canSelectLanguage(code) ? "简繁可用" : "系统不支持")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         default:
             EmptyView()
         }
@@ -311,8 +335,7 @@ struct SettingsView: View {
         Binding(
             get: { appState.store.settings[keyPath: keyPath] },
             set: { newValue in
-                // 二次防御：不允许把不受支持的语言设为默认
-                if let code = newValue, supportStatuses[code] == .unsupported { return }
+                if let code = newValue, !canSelectLanguage(code) { return }
                 commit {
                     $0[keyPath: keyPath] = newValue
                     if let code = newValue {

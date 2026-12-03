@@ -2,7 +2,7 @@ APP = AppleMTDeepLX
 SCHEME = $(APP)
 DERIVED = .build-derived
 
-.PHONY: all generate build run release clean bump
+.PHONY: all generate build test run release clean bump
 
 all: generate build
 
@@ -13,6 +13,10 @@ generate:
 ## Debug 构建
 build: generate
 	xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) build
+
+## API 路由与语言策略回归（无须语言包）
+test: generate
+	xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) -destination 'platform=macOS' test
 
 ## Release 构建
 release: generate

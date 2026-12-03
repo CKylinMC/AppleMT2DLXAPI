@@ -15,6 +15,8 @@ struct LanguagePolicy: Sendable {
     let defaultTarget: Locale.Language?
     let forceDefaultSource: Bool
     let forceDefaultTarget: Bool
+    private let passthroughSameLanguage: Bool
+    private let convertChineseScript: Bool
 
     init(settings: AppSettings) {
         enabledSet = Set(settings.enabledLanguages
@@ -26,6 +28,18 @@ struct LanguagePolicy: Sendable {
         defaultTarget = defaultTargetCode.flatMap(LanguageCodes.localeLanguage(forTargetCode:))
         forceDefaultSource = settings.forceDefaultSource
         forceDefaultTarget = settings.forceDefaultTarget
+        passthroughSameLanguage = settings.passthroughSameLanguage
+        convertChineseScript = settings.convertChineseScript
+    }
+
+    func shouldPassThrough(source: Locale.Language, target: Locale.Language) -> Bool {
+        passthroughSameLanguage && source.minimalIdentifier == target.minimalIdentifier
+    }
+
+    /// 只用有效源语言确认中文，转换方向由目标码决定。
+    func chineseScriptConversion(source: Locale.Language, targetCode: String) -> ChineseScript? {
+        guard convertChineseScript, source.languageCode?.identifier == "zh" else { return nil }
+        return ChineseScript(languageCode: targetCode)
     }
 
     /// 启用列表是否为空（= 全部启用）。
