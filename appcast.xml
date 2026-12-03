@@ -92,5 +92,29 @@
                  length="3466552"
                  type="application/octet-stream" />
     </item>
+    <item>
+      <title>Version 1.2.0</title>
+      <pubDate>Thu, 03 Dec 2026 15:47:16 +0800</pubDate>
+      <description><![CDATA[
+<p><b>✨ 新增功能</b></p>
+<ul>
+<li>新增同语直出与简繁转换</li>
+</ul>
+<p><b>🐛 问题修复</b></p>
+<ul>
+<li>避免回退源语言触发同语直出</li>
+</ul>
+<p><b>🔧 其他</b></p>
+<ul>
+<li>锁定依赖并隔离签名发布</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/CKylinMC/AppleMT2DLXAPI/releases/download/v1.2.0/AppleMTDeepLX-1.2.0.zip"
+                 sparkle:version="11"
+                 sparkle:shortVersionString="1.2.0"
+                 sparkle:edSignature="JMvrJ6RU8Bk+OjxCklWiZq8oVvb/DfqUuR4NeZbj9Z1HAD/hRN97s6uTcQIn18jcbPoxwpaOiJ06qQpIH6JhBQ=="
+                 length="4078002"
+                 type="application/octet-stream" />
+    </item>
   </channel>
 </rss>
