@@ -2,13 +2,13 @@
 
 将 **macOS 系统翻译**（Apple Translation 框架，端侧离线运行）以 **DeepLX 兼容的本地 HTTP API** 形式提供，供浏览器翻译插件（如陪读蛙、沉浸式翻译等）与其他软件集成。
 
-- 纯原生实现：SwiftUI + Network.framework + Translation，零第三方依赖
+- 原生实现：SwiftUI + Network.framework + Translation
 - 菜单栏常驻（仅在设置窗口打开时短暂显示 Dock 图标）
 - 同时兼容 DeepLX `free`、`v1` 与 DeepL 官方 `v2` 三套接口格式
 - 并发排队、超时控制、可选鉴权、局域网访问开关
 - 内置自动更新（Sparkle，基于 GitHub Releases）
 
-> 开发者：CKylinMC ｜ 版本：1.0.0 ｜ Bundle ID：`in.ckyl.applemtdeeplx`
+> 开发者：CKylinMC ｜ [已发布版本](https://github.com/CKylinMC/AppleMT2DLXAPI/releases) ｜ Bundle ID：`in.ckyl.applemtdeeplx`
 
 ---
 

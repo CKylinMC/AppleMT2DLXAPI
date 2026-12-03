@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | macOS | 26.0+ | Translation 无头会话 API 的硬性要求 |
 | Xcode | 26+ | 需包含 MacOSX 26.0+ SDK |
-| xcodegen | 最新稳定版 | 生成 `.xcodeproj`：`brew install xcodegen` |
+| xcodegen | CI 固定 2.46.0 | 生成 `.xcodeproj`；本地建议使用同版本 |
 
 ## 目录结构与模块职责
 
@@ -21,8 +21,9 @@
 │   ├── bump.sh                      # 版本计算、写入、提交与打 tag
 │   ├── release-notes.sh             # Conventional Commits 分类更新日志
 │   ├── update-appcast.sh            # appcast.xml 条目插入/去重
+│   ├── publish-appcast.sh           # 仅更新 release 分支的 appcast.xml
 │   └── sign-release.sh              # 分发前统一 adhoc 深重签（CI 与本地共用）
-├── .github/workflows/release.yml    # tag 触发的自动发布流水线
+├── .github/workflows/release.yml    # PR 构建验收；受信 tag 签名与发布
 ├── Resources/
 │   ├── Info.plist                   # LSUIElement、版本、zh-Hans
 │   └── Assets.xcassets              # 应用图标
@@ -166,19 +167,24 @@ macOS 自带 GNU Make 3.81 会把 `--` 开头参数当作自身选项，因此�
 默认行为：写入 project.yml → `chore(release): vX.Y.Z` 提交 → 打 tag `vX.Y.Z`。
 防呆：脏工作区拒绝执行、拒绝降级/重复版本、tag 已存在报错。
 
+通过 PR 更新版本时，用 `./bump minor --no-commit --no-tag`（补丁版把 `minor` 换成 `patch`）。
+审核合并后，在远端 `main` 上对应的发布提交创建 tag，只推送本次版本的 tag。
+
 ### 发布流水线（GitHub Actions）
 
-推送 tag `vX.Y.Z`（或 `vX.Y.Z-beta.N`）后 `.github/workflows/release.yml` 自动执行：
+PR 在只读作业中运行回归、Release 构建、ad-hoc 重签、启动自检和打包。发布 tag
+`vX.Y.Z`（或 `vX.Y.Z-beta.N`）还需指向 `main` 历史中的提交，并和 `project.yml` 版本一致。
 
-1. 校验 tag 格式与 project.yml 版本一致性
-2. `make release` 构建 → `scripts/sign-release.sh` 统一 adhoc 深重签 → 启动自检（真实启动判活，
-   拦截 dyld 拒绝加载的坏包）
-3. `ditto` 打包 zip，用 Sparkle `sign_update` EdDSA 签名
-4. 按 Conventional Commits 生成分类更新日志（feat→新增功能 / fix→问题修复 /
-   perf→性能优化 / 其余→其他）
-5. 创建 GitHub Release（tag 带后缀时标记 prerelease）
-6. 更新 `appcast.xml`（beta 条目带 `sparkle:channel="beta"`）并推送到专用 `release` 孤儿分支
-   （仅存 appcast.xml，首次发布自动创建，不污染 main）
+单独的发布作业按归档 ID 下载本次制品并校验摘要。Sparkle 签名密钥仅注入签名步骤，
+由标准输入传给 `sign_update`。随后创建 GitHub Release，并只更新 `release` 分支的
+`appcast.xml`；该分支的其他文件会使 feed 更新停止。Beta 版本同时标记为预发布和 `beta` 通道。
+
+**更新依赖时同批审查版本与校验值。** Actions 固定完整提交 SHA，Xcode 固定为 runner
+上的 26.6，XcodeGen 归档和 Sparkle 签名工具均在解压前验证上游 SHA-256。升级 Sparkle
+时同步更新 `project.yml` 的提交和工作流中的签名工具版本及摘要。
+
+仓库管理员可用 GitHub 规则集保护 `main` 与 `v*` 标签，限制发布者，并强制 Actions 使用完整 SHA。
+这些权限规则在 GitHub 仓库设置中管理。
 
 ### Sparkle 密钥（一次性配置）
 
@@ -202,8 +208,8 @@ gh release delete vX.Y.Z --yes --cleanup-tag             # 删 Release 与资产
 
 ### Sparkle 集成要点
 
-- SPM 依赖钉死于 `project.yml`（`exactVersion`）：`*.xcodeproj` 被 gitignore，
-  Package.resolved 无法提交，靠钉版保证 CI 可复现。
+- `project.yml` 用完整提交锁定 Sparkle；该提交的 SwiftPM 清单固定框架归档的 SHA-256。
+  `*.xcodeproj` 和生成的 `Package.resolved` 仍为本地产物。
 - `SPUStandardUpdaterController` 是 ObjC 类（不符合 Observable），经 `UpdaterAccess`
   （`@Observable` 包装）注入 SwiftUI 环境；通道代理按 `receiveBetaUpdates`
   偏好返回允许通道（刻意存于 Sparkle 自带 UserDefaults，不进 AppSettings）。
@@ -232,6 +238,7 @@ gh release delete vX.Y.Z --yes --cleanup-tag             # 删 Release 与资产
 ## 测试用例清单
 
 `make test` 使用替身翻译器验证三条路由的判定、批次回填和设置兼容。
+`bash Tests/release-scripts.sh` 在临时 Git 仓库验证版本读写、日志转义和 feed 发布。
 打开「设置 → 翻译」，在服务运行中切换两个开关，用例 15 和 19 可验证下一条请求即时生效；用例 20 验证跨语翻译与批次回填。
 
 服务启动后逐项执行（默认未开鉴权）：

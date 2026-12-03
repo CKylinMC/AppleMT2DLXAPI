@@ -37,11 +37,11 @@ EOF
 }
 
 current_version() {
-    sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' "$PROJECT_YML" | head -1
+    sed -nE 's/^[[:blank:]]*MARKETING_VERSION: "([^"]+)"[[:blank:]]*$/\1/p' "$PROJECT_YML"
 }
 
 current_build() {
-    sed -n 's/.*CURRENT_PROJECT_VERSION: "\(.*\)"/\1/p' "$PROJECT_YML" | head -1
+    sed -nE 's/^[[:blank:]]*CURRENT_PROJECT_VERSION: "([^"]+)"[[:blank:]]*$/\1/p' "$PROJECT_YML"
 }
 
 # compare_versions A B -> 打印 1 / 0 / -1（A 相对 B）
@@ -54,8 +54,8 @@ compare_versions() {
     local pairs=("$a1 $b1" "$a2 $b2" "$a3 $b3") p x y
     for p in "${pairs[@]}"; do
         read -r x y <<< "$p"
-        if (( x > y )); then echo 1; return; fi
-        if (( x < y )); then echo -1; return; fi
+        if (( 10#$x > 10#$y )); then echo 1; return; fi
+        if (( 10#$x < 10#$y )); then echo -1; return; fi
     done
     if [[ "$a_suf" == "$b_suf" ]]; then echo 0; return; fi
     # 基础三元组相同：无后缀（正式版）大于带后缀（预发布）
@@ -65,7 +65,7 @@ compare_versions() {
     an="${an#.}"; bn="${bn#.}"
     [[ -z "$an" ]] && an=0
     [[ -z "$bn" ]] && bn=0
-    if (( an > bn )); then echo 1; else echo -1; fi
+    if (( 10#$an > 10#$bn )); then echo 1; else echo -1; fi
 }
 
 # ---------- 参数解析 ----------
@@ -91,7 +91,7 @@ for arg in "$@"; do
 done
 
 CUR="$(current_version)"
-[[ -n "$CUR" ]] || die "无法从 $PROJECT_YML 读取 MARKETING_VERSION"
+[[ "$CUR" =~ $VERSION_RE ]] || die "$PROJECT_YML 的 MARKETING_VERSION 格式无效或重复"
 
 if (( DUMP )); then
     echo "$CUR"
@@ -113,16 +113,16 @@ else
         if (( BETA )); then
             # 当前已是 beta：递增 beta 序号
             N="${CUR##*-beta}"; N="${N#.}"; [[ -z "$N" ]] && N=0
-            NEW="$BASE-beta.$(( N + 1 ))"
+            NEW="$BASE-beta.$(( 10#$N + 1 ))"
         else
             # 定稿：去掉 beta 后缀
             NEW="$BASE"
         fi
     else
         case "$L" in
-            patch) NEW="$MA.$MI.$(( PA + 1 ))" ;;
-            minor) NEW="$MA.$(( MI + 1 )).0" ;;
-            major) NEW="$(( MA + 1 )).0.0" ;;
+            patch) NEW="$MA.$MI.$(( 10#$PA + 1 ))" ;;
+            minor) NEW="$MA.$(( 10#$MI + 1 )).0" ;;
+            major) NEW="$(( 10#$MA + 1 )).0.0" ;;
         esac
         (( BETA )) && NEW="$NEW-beta.1"
     fi
@@ -145,9 +145,12 @@ if (( DO_GIT )); then
 fi
 
 # ---------- 写入 ----------
-NEW_BUILD=$(( $(current_build) + 1 ))
-sed -E -i '' "s|(MARKETING_VERSION: \").*(\")|\1$NEW\2|" "$PROJECT_YML"
-sed -E -i '' "s|(CURRENT_PROJECT_VERSION: \").*(\")|\1$NEW_BUILD\2|" "$PROJECT_YML"
+CUR_BUILD="$(current_build)"
+[[ "$CUR_BUILD" =~ ^[0-9]+$ ]] || die "$PROJECT_YML 的 CURRENT_PROJECT_VERSION 必须是唯一的数字值"
+NEW_BUILD=$(( 10#$CUR_BUILD + 1 ))
+sed -E -i '' \
+    -e "s|^([[:blank:]]*MARKETING_VERSION: \")[^\"]+(\"[[:blank:]]*)$|\1$NEW\2|" \
+    -e "s|^([[:blank:]]*CURRENT_PROJECT_VERSION: \")[^\"]+(\"[[:blank:]]*)$|\1$NEW_BUILD\2|" "$PROJECT_YML"
 
 echo "${CUR} -> ${NEW}（build ${NEW_BUILD}）"
 
@@ -172,5 +175,5 @@ fi
 if (( ! NO_TAG )); then
     git tag "v$NEW"
     echo "已创建 tag: v$NEW"
-    echo "提示：git push origin main --tags 后 GitHub Actions 将自动发布"
+    echo "提示：确认该提交已进入远端 main 后，git push origin v$NEW 将触发发布"
 fi
