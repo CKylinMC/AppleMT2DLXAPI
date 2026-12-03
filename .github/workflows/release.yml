@@ -1,71 +1,103 @@
 name: Release
 
-# tag 推送触发：仅放行 vX.Y.Z / vX.Y.Z-beta.N 形式（由 gate job 正则校验）
 on:
+  pull_request:
+    branches: [main]
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
 concurrency:
-  group: release
+  group: ${{ github.event_name == 'push' && 'release' || format('release-check-{0}', github.ref) }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
 
 env:
   APP: AppleMTDeepLX
+  # 下载项与上游 Release 发布的 SHA-256 一起更新。
+  XCODEGEN_VERSION: "2.46.0"
+  XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+  # Sparkle 版本与 project.yml 中锁定的 SwiftPM 提交保持一致。
   SPARKLE_VERSION: "2.9.6"
+  SPARKLE_SHA256: "52bf9e88cdd972fc0c81501377a880e90d47031bd8ca5462488f843e2609e192"
 
 jobs:
   gate:
-    name: 校验 tag 格式
-    runs-on: ubuntu-latest
+    name: 校验发布入口
+    runs-on: ubuntu-24.04
     outputs:
       ok: ${{ steps.check.outputs.ok }}
     steps:
       - id: check
         run: |
-          if [[ "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
-            echo "跳过非版本 tag：${GITHUB_REF_NAME}"
             echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
 
-  release:
-    name: 构建并发布
+  build:
+    name: 构建与验收
     needs: gate
     if: needs.gate.outputs.ok == 'true'
     runs-on: macos-26
+    permissions:
+      contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    outputs:
+      build_number: ${{ steps.version.outputs.build_number }}
+      artifact_id: ${{ steps.package.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: 环境断言
+      - name: 校验版本与来源
+        id: version
+        run: |
+          VERSION="$(sed -nE 's/^[[:blank:]]*MARKETING_VERSION: "([^"]+)"[[:blank:]]*$/\1/p' project.yml)"
+          BUILD="$(sed -nE 's/^[[:blank:]]*CURRENT_PROJECT_VERSION: "([^"]+)"[[:blank:]]*$/\1/p' project.yml)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ || ! "$BUILD" =~ ^[0-9]+$ ]]; then
+            echo "::error::project.yml 的发布版本或构建号格式无效"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ "v$VERSION" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::tag 与 project.yml 的版本不一致"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "::error::发布 tag 必须来自 main 的提交历史"
+              exit 1
+            fi
+          fi
+          printf 'version=%s\nbuild_number=%s\n' "$VERSION" "$BUILD" >> "$GITHUB_OUTPUT"
+
+      - name: 安装固定版本 XcodeGen
         run: |
           xcodebuild -version
           xcrun --show-sdk-version
+          TOOL_DIR="$(mktemp -d "$RUNNER_TEMP/xcodegen.XXXXXX")"
+          ARCHIVE="$TOOL_DIR/xcodegen.zip"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$ARCHIVE" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          printf '%s  %s\n' "$XCODEGEN_SHA256" "$ARCHIVE" | shasum -a 256 --check
+          ditto -x -k "$ARCHIVE" "$TOOL_DIR"
+          printf '%s\n' "$TOOL_DIR/xcodegen/bin" >> "$GITHUB_PATH"
+          "$TOOL_DIR/xcodegen/bin/xcodegen" --version
 
-      - name: 安装 xcodegen
-        run: |
-          brew install xcodegen
-          xcodegen --version
+      - name: 发布脚本回归
+        run: bash Tests/release-scripts.sh
 
-      - name: 版本一致性校验
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PROJECT_VERSION="$(sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' project.yml)"
-          if [[ "$TAG_VERSION" != "$PROJECT_VERSION" ]]; then
-            echo "::error::tag 版本 $TAG_VERSION 与 project.yml MARKETING_VERSION（$PROJECT_VERSION）不一致，是否忘记 make bump？"
-            exit 1
-          fi
-          # 构建号供后续 appcast 使用（Sparkle 依赖它判断更新新旧）
-          BUILD_NUMBER="$(sed -n 's/.*CURRENT_PROJECT_VERSION: "\(.*\)"/\1/p' project.yml)"
-          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+      - name: 翻译功能回归
+        if: github.event_name == 'pull_request'
+        run: make test
 
       - name: Release 构建
         run: make release
@@ -73,136 +105,136 @@ jobs:
       - name: 统一 adhoc 重签并验证
         run: bash scripts/sign-release.sh ".build-derived/Build/Products/Release/$APP.app"
 
-      # 静态 verify 无法检出“双重独立 adhoc 签名”类缺陷（坏包也能通过
-      # --verify --deep --strict），必须真实启动判活，防止再次发布 dyld
-      # 拒绝加载的坏包。默认配置不启动服务、不注册登录项，无副作用。
-      - name: 启动自检（拦截 dyld 无法加载的坏包）
+      - name: 启动自检
         run: |
           APP_PATH=".build-derived/Build/Products/Release/$APP.app"
-          "$APP_PATH/Contents/MacOS/$APP" > launch.log 2>&1 &
+          "$APP_PATH/Contents/MacOS/$APP" > "$RUNNER_TEMP/launch.log" 2>&1 &
           PID=$!
+          trap 'kill "$PID" 2>/dev/null || true' EXIT
           sleep 6
-          if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID"
-            echo "启动自检通过：进程存活超过 6 秒"
-          else
-            echo "::error::应用启动即退出（典型为签名/库加载问题），日志如下："
-            cat launch.log
+          if ! kill -0 "$PID" 2>/dev/null; then
+            echo "::error::应用启动后提前退出"
+            cat "$RUNNER_TEMP/launch.log"
             exit 1
           fi
 
-      # Sparkle 用 CFBundleVersion 与 appcast 的 sparkle:version 比较新旧，
-      # 构建产物版本号错误会导致更新永远无法下发，必须拦截。
-      - name: 产物版本号校验
+      - name: 校验并打包发布制品
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
           APP_PATH=".build-derived/Build/Products/Release/$APP.app"
           PLIST="$APP_PATH/Contents/Info.plist"
           SHORT="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$PLIST")"
           BUILD="$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$PLIST")"
-          echo "产物版本：$SHORT（build $BUILD），预期：${GITHUB_REF_NAME#v}（build $BUILD_NUMBER）"
-          if [[ "$SHORT" != "${GITHUB_REF_NAME#v}" || "$BUILD" != "$BUILD_NUMBER" ]]; then
-            echo "::error::产物版本号与 tag/project.yml 不一致"
+          if [[ "$SHORT" != "$VERSION" || "$BUILD" != "$BUILD_NUMBER" ]]; then
+            echo "::error::产物版本号与 project.yml 不一致"
+            exit 1
+          fi
+          BUNDLE="$RUNNER_TEMP/release-bundle"
+          mkdir -p "$BUNDLE"
+          ditto -c -k --keepParent --sequesterRsrc --zlibCompressionLevel 9 \
+            "$APP_PATH" "$BUNDLE/$APP-$VERSION.zip"
+          PREV_TAG="$(git tag -l 'v*' --merged HEAD --sort=-v:refname \
+            | awk -v cur="$GITHUB_REF_NAME" '$0 != cur && /^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$/ { print; exit }')"
+          NOTES_REFS=()
+          if [[ -n "$PREV_TAG" ]]; then NOTES_REFS=("$PREV_TAG" HEAD); fi
+          bash scripts/release-notes.sh "${NOTES_REFS[@]}" > "$BUNDLE/notes.md"
+          bash scripts/release-notes.sh --html "${NOTES_REFS[@]}" > "$BUNDLE/notes.html"
+
+      - name: 交付归档
+        id: package
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-bundle/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: 签名与发布
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: macos-26
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 校验归档引用
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: |
+          if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::缺少当前构建交付的归档 ID"
             exit 1
           fi
 
-      - name: 打包 zip
-        run: |
-          mkdir -p dist
-          ditto -c -k --keepParent --sequesterRsrc --zlibCompressionLevel 9 \
-            ".build-derived/Build/Products/Release/$APP.app" \
-            "dist/$APP-${GITHUB_REF_NAME#v}.zip"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          digest-mismatch: error
+          path: ${{ runner.temp }}/release-bundle/
 
-      - name: 下载 Sparkle 工具链
+      - name: 下载并校验 Sparkle 签名工具
         run: |
-          curl -fsSL -o Sparkle.tar.xz \
+          TOOL_DIR="$(mktemp -d "$RUNNER_TEMP/sparkle.XXXXXX")"
+          ARCHIVE="$TOOL_DIR/Sparkle.tar.xz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$ARCHIVE" \
             "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
-          mkdir -p sparkle-bin
-          tar -xf Sparkle.tar.xz -C sparkle-bin
+          printf '%s  %s\n' "$SPARKLE_SHA256" "$ARCHIVE" | shasum -a 256 --check
+          tar -xf "$ARCHIVE" -C "$TOOL_DIR"
+          printf 'SPARKLE_SIGN_UPDATE=%s\n' "$TOOL_DIR/bin/sign_update" >> "$GITHUB_ENV"
 
       - name: EdDSA 签名更新包
+        id: sign
         env:
           SPARKLE_EDDSA_KEY_B64: ${{ secrets.SPARKLE_EDDSA_KEY_B64 }}
         run: |
-          if [[ -z "$SPARKLE_EDDSA_KEY_B64" ]]; then
-            echo "::error::缺少 Secret SPARKLE_EDDSA_KEY_B64（generate_keys -x 导出的私钥内容）"
-            exit 1
-          fi
-          printf '%s' "$SPARKLE_EDDSA_KEY_B64" > sparkle-key.txt
-          ZIP="dist/$APP-${GITHUB_REF_NAME#v}.zip"
-          OUT="$(sparkle-bin/bin/sign_update --ed-key-file sparkle-key.txt "$ZIP")"
-          rm -f sparkle-key.txt
+          : "${SPARKLE_EDDSA_KEY_B64:?缺少 Sparkle 签名密钥}"
+          ZIP="$RUNNER_TEMP/release-bundle/$APP-${GITHUB_REF_NAME#v}.zip"
+          OUT="$(printf '%s\n' "$SPARKLE_EDDSA_KEY_B64" | "$SPARKLE_SIGN_UPDATE" --ed-key-file - "$ZIP")"
           SIG="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' <<< "$OUT")"
           LEN="$(sed -n 's/.*length="\([^"]*\)".*/\1/p' <<< "$OUT")"
-          if [[ -z "$SIG" || -z "$LEN" ]]; then
-            echo "::error::sign_update 输出解析失败"
-            echo "$OUT"
+          if [[ ! "$SIG" =~ ^[A-Za-z0-9+/]{86}==$ || ! "$LEN" =~ ^[0-9]+$ || "$LEN" != "$(stat -f %z "$ZIP")" ]]; then
+            echo "::error::Sparkle 签名输出或归档长度无效"
             exit 1
           fi
-          echo "ED_SIGNATURE=$SIG" >> "$GITHUB_ENV"
-          echo "ZIP_LENGTH=$LEN" >> "$GITHUB_ENV"
-
-      - name: 生成分类更新日志
-        run: |
-          PREV_TAG="$(git tag -l 'v*' --merged HEAD --sort=-v:refname \
-            | awk -v cur="$GITHUB_REF_NAME" '$0 != cur { print; exit }')"
-          echo "上一 tag：${PREV_TAG:-（无，输出全部历史）}"
-          bash scripts/release-notes.sh ${PREV_TAG:+"$PREV_TAG"} HEAD > notes.md
-          bash scripts/release-notes.sh --html ${PREV_TAG:+"$PREV_TAG"} HEAD > notes.html
+          printf 'signature=%s\nlength=%s\n' "$SIG" "$LEN" >> "$GITHUB_OUTPUT"
 
       - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           TAG="$GITHUB_REF_NAME"
-          ARGS=(--title "$TAG" --notes-file notes.md)
-          # tag 含后缀（如 -beta.N）时标记为预发布
-          [[ "$TAG" == *-* ]] && ARGS+=(--prerelease)
+          BUNDLE="$RUNNER_TEMP/release-bundle"
+          ZIP="$BUNDLE/$APP-${TAG#v}.zip"
+          ARGS=(--title "$TAG" --notes-file "$BUNDLE/notes.md")
+          if [[ "$TAG" == *-* ]]; then ARGS+=(--prerelease); fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" "${ARGS[@]}"
-            gh release upload "$TAG" dist/*.zip --clobber
+            gh release upload "$TAG" "$ZIP" --clobber
           else
-            gh release create "$TAG" "${ARGS[@]}" dist/*.zip
+            gh release create "$TAG" --verify-tag "${ARGS[@]}" "$ZIP"
           fi
 
-      - name: 更新 appcast.xml 并推送到 release 分支
+      - name: 发布 appcast.xml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          ED_SIGNATURE: ${{ steps.sign.outputs.signature }}
+          ZIP_LENGTH: ${{ steps.sign.outputs.length }}
         run: |
           TAG="$GITHUB_REF_NAME"
           VERSION="${TAG#v}"
-          CHANNEL=""
-          if [[ "$TAG" == *-* ]]; then CHANNEL="beta"; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          for attempt in 1 2 3; do
-            # release 为专用孤儿分支，仅存 appcast.xml；不存在时用仓库模板初始化
-            git fetch origin release || true
-            if git show-ref --verify --quiet refs/remotes/origin/release; then
-              git checkout -B release origin/release
-            else
-              git checkout --orphan release
-              git rm -rf --quiet .
-              git show "$GITHUB_REF_NAME":appcast.xml > appcast.xml
-            fi
-            # 从 tag 提取脚本（不入索引），避免 release 分支混入其他文件
-            mkdir -p scripts
-            git show "$GITHUB_REF_NAME":scripts/update-appcast.sh > scripts/update-appcast.sh
-            bash scripts/update-appcast.sh \
-              --version "$VERSION" \
-              --build "$BUILD_NUMBER" \
-              --url "https://github.com/${{ github.repository }}/releases/download/$TAG/$APP-$VERSION.zip" \
-              --signature "$ED_SIGNATURE" \
-              --length "$ZIP_LENGTH" \
-              ${CHANNEL:+--channel "$CHANNEL"} \
-              --notes-file notes.html
-            git add appcast.xml
-            if git diff --cached --quiet; then
-              echo "appcast 已是最新，跳过推送"
-              exit 0
-            fi
-            git commit -m "chore(release): publish appcast for $TAG"
-            if git push origin release; then
-              echo "appcast 已发布"
-              exit 0
-            fi
-            echo "推送被拒绝（第 $attempt/3 次），重试"
-            sleep 3
-          done
-          echo "::error::appcast 推送失败，请手工更新 release 分支的 appcast.xml"
-          exit 1
+          CHANNEL_ARGS=()
+          if [[ "$TAG" == *-* ]]; then CHANNEL_ARGS=(--channel beta); fi
+          gh auth setup-git --hostname github.com
+          bash scripts/publish-appcast.sh "$TAG" \
+            --build "$BUILD_NUMBER" \
+            --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$APP-$VERSION.zip" \
+            --signature "$ED_SIGNATURE" --length "$ZIP_LENGTH" \
+            --notes-file "$RUNNER_TEMP/release-bundle/notes.html" "${CHANNEL_ARGS[@]}"

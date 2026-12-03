@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// 自动语言规则编辑器：target_lang=auto/AUTO 时的输出语言规则池（自上而下首条命中）。
+/// 自动语言规则编辑器：target_lang=auto/AUTO 时的输出语言规则池。
 /// 行编辑全部经 onCommit 走设置事务通道：校验失败不落盘，父级以行内红字提示。
 /// 空规则列表 = 使用内置默认规则（中文（简/繁）→ 英语、其余 → 中文）。
 struct AutoRulesSection: View {
     let settings: AppSettings
-    /// 系统支持且可展示的语言码（探测为不支持的语言已过滤）
+    /// 可新增的语言码（含可本地转换的中文变体）。
     let supportedCodes: [String]
     /// 顶层校验错误文案（最近一次被拒绝的写入或当前配置派生错误）
     let topErrorText: String?
@@ -17,7 +17,7 @@ struct AutoRulesSection: View {
 
     var body: some View {
         Section {
-            Text("仅当请求 target_lang 显式为 auto 或 AUTO 时生效：按自上而下顺序匹配第一条规则决定输出语言。规则列表为空时使用默认规则：中文（简/繁）→ 英语、其余语言 → 中文。")
+            Text("仅当 target_lang 为 auto 时生效。按顺序采用首个命中的跨语或简繁转换目标；如果只有同语规则命中，开启「同语原样返回」时采用首条。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             if rules.isEmpty {
@@ -73,6 +73,7 @@ struct AutoRulesSection: View {
 
     private func ruleRow(_ rule: AutoTargetRule) -> some View {
         let index = rules.firstIndex { $0.id == rule.id } ?? 0
+        let targetCodes = supportedCodes.contains(rule.targetCode) ? supportedCodes : [rule.targetCode] + supportedCodes
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Picker("条件", selection: modeBinding(rule.id)) {
@@ -84,7 +85,7 @@ struct AutoRulesSection: View {
                 Text("翻译为")
                     .foregroundStyle(.secondary)
                 Picker("输出语言", selection: targetBinding(rule.id)) {
-                    ForEach(supportedCodes, id: \.self) { code in
+                    ForEach(targetCodes, id: \.self) { code in
                         Text("\(LanguageCodes.displayName(for: code))（\(code)）").tag(code)
                     }
                 }
@@ -130,11 +131,14 @@ struct AutoRulesSection: View {
 
     /// 指定语言条件的选择网格（两列滚动勾选，样式同语言页启用列表）。
     private func languageGrid(_ rule: AutoTargetRule) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let conditionCodes = LanguageCodes.validTargetCodes.filter {
+            supportedCodes.contains($0) || rule.languages.contains($0)
+        }
+        return VStack(alignment: .leading, spacing: 4) {
             DisclosureGroup("条件语言（已选 \(rule.languages.count)）") {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
-                        ForEach(supportedCodes, id: \.self) { code in
+                        ForEach(conditionCodes, id: \.self) { code in
                             Toggle(isOn: languageBinding(rule.id, code)) {
                                 Text("\(LanguageCodes.displayName(for: code))（\(code)）")
                                     .lineLimit(1)

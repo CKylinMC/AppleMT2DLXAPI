@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// DeepLX 协议适配层：解析校验 → 调度翻译 → 错误码映射 → 组装响应。
+/// DeepLX 协议适配层：解析校验 → 原样返回、转换或调度翻译 → 组装响应。
 ///
 /// 错误语义对齐 DeepLX v1.2.1：
 /// - 400：target_lang/source_lang 非法（响应附合法码列表）
@@ -10,13 +10,21 @@ import os
 /// - 429：队列满 / 请求超时（附 Retry-After）
 /// - 503：语言包未安装 / 引擎内部错误
 final class DeepLXHandler: Sendable {
-    private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "DeepLX")
-    private let scheduler: TranslationScheduler
-    private let store: SettingsStore
+    typealias Translate = @Sendable ([String], Locale.Language, Locale.Language) async throws -> [TranslationResult]
 
-    init(scheduler: TranslationScheduler, store: SettingsStore) {
-        self.scheduler = scheduler
+    private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "DeepLX")
+    private let store: SettingsStore
+    private let translate: Translate
+
+    convenience init(scheduler: TranslationScheduler, store: SettingsStore) {
+        self.init(store: store) { texts, source, target in
+            try await scheduler.translate(texts: texts, source: source, target: target)
+        }
+    }
+
+    init(store: SettingsStore, translate: @escaping Translate) {
         self.store = store
+        self.translate = translate
     }
 
     // MARK: - 端点入口
@@ -95,17 +103,17 @@ final class DeepLXHandler: Sendable {
         let settings = await MainActor.run { store.settings }
         let policy = LanguagePolicy(settings: settings)
 
-        // 源语言解析（先源后标：目标语言的回退判断依赖已解析的源语言）
+        // 非文字项绕过检测与翻译，结果按原始下标回填。
+        let textIndices = texts.indices.filter { Self.containsLetter(texts[$0]) }
+        let languageTexts = textIndices.map { texts[$0] }
         let source: SourceDescriptor
-        switch resolveSourceLocale(sourceLang: sourceLang, texts: texts, policy: policy) {
+        switch resolveSourceLocale(sourceLang: sourceLang, texts: languageTexts, policy: policy) {
         case .success(let descriptor):
             source = descriptor
         case .failure(let message):
             return errorResponse(400, message)
         }
 
-        // 目标语言解析：target_lang=auto/AUTO 走规则池；缺失/空沿用默认输出回退；
-        // 其余按强制默认 → 显式指定 → 与源相同回退默认的既有语义
         let targetLocale: Locale.Language
         let targetEcho: String
         switch resolveTargetLocale(
@@ -119,10 +127,21 @@ final class DeepLXHandler: Sendable {
         }
 
         do {
-            let results = try await scheduler.translate(
-                texts: texts, source: source.locale, target: targetLocale)
-            let payload = buildPayload(results, targetEcho)
-            return .jsonEncoded(payload)
+            let sourceCode = LanguageCodes.deeplCode(for: source.locale)
+            var results = texts.map { TranslationResult(text: $0, detectedSourceCode: sourceCode) }
+            if let script = policy.chineseScriptConversion(source: source.locale, targetCode: targetEcho) {
+                for index in textIndices {
+                    results[index] = TranslationResult(
+                        text: try script.convert(texts[index]), detectedSourceCode: sourceCode)
+                }
+            } else if !languageTexts.isEmpty,
+                      !source.canUseSameLanguageTarget(targetLocale, policy: policy) {
+                let translated = try await translate(languageTexts, source.locale, targetLocale)
+                for (index, result) in zip(textIndices, translated) {
+                    results[index] = result
+                }
+            }
+            return .jsonEncoded(buildPayload(results, targetEcho))
         } catch let engineError as TranslationEngineError {
             var extraHeaders: [String: String] = [:]
             if engineError.httpStatus == 429 {
@@ -139,6 +158,15 @@ final class DeepLXHandler: Sendable {
         }
     }
 
+    private static func containsLetter(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter: true
+            default: false
+            }
+        }
+    }
+
     // MARK: - 语言策略解析
 
     /// 源语言解析结果：失败时携带 400 错误文案。
@@ -147,23 +175,26 @@ final class DeepLXHandler: Sendable {
         case failure(String)
     }
 
-    /// 已解析的源语言及其来源信息（供 AUTO 规则引擎区分显式/强制/检测）。
+    /// 源语言的有效值及其来源，供直出和 AUTO 规则分别判断。
     private struct SourceDescriptor: Sendable {
-        let locale: Locale.Language
-        /// 请求显式指定并合法的规范码（非 auto/空）
-        let explicitCode: String?
-        /// 服务器决定（强制默认输入 / 检测失败回退）的规范码
-        let forcedCode: String?
-        /// 自动检测出的规范码（检测成功且可用时）
-        let detectedCode: String?
-
-        /// 解析失败时的回退提示（如"检测失败回退"日志场景使用）。
-        var resolutionLog: String {
-            if let code = explicitCode { return "显式指定 \(code)" }
-            if let code = forcedCode { return "服务器回退 \(code)" }
-            if let code = detectedCode { return "自动检测 \(code)" }
-            return "未知"
+        enum Origin: String, Sendable {
+            case explicit = "显式指定"
+            case forced = "强制默认"
+            case detected = "自动检测"
+            case fallback = "服务器回退"
+            case nonTextDefault = "非文字回填"
         }
+
+        let locale: Locale.Language
+        let code: String
+        let origin: Origin
+
+        /// 含文字时要求已确定的源语言；纯非文字项可保留原有的目标选择。
+        func canUseSameLanguageTarget(_ target: Locale.Language, policy: LanguagePolicy) -> Bool {
+            origin != .fallback && policy.shouldPassThrough(source: locale, target: target)
+        }
+
+        var resolutionLog: String { "\(origin.rawValue) \(code)" }
     }
 
     /// 目标语言解析结果：成功时携带实际生效的语言与回填码。
@@ -173,15 +204,13 @@ final class DeepLXHandler: Sendable {
     }
 
     /// 解析源语言：强制默认 → 显式指定（校验启用）→ 自动检测（不可用时回退默认输入）。
-    /// 返回的 SourceDescriptor 携带来源信息，供 AUTO 规则引擎区分显式/强制/检测。
     private func resolveSourceLocale(
         sourceLang: String?, texts: [String], policy: LanguagePolicy
     ) -> SourceResolution {
         // 强制使用默认输入语言：跳过检测与请求码
         if policy.forceDefaultSource, let forced = policy.defaultSource, let code = policy.defaultSourceCode {
             logger.notice("强制使用默认输入语言 \(code, privacy: .public)")
-            return .success(SourceDescriptor(
-                locale: forced, explicitCode: nil, forcedCode: code, detectedCode: nil))
+            return .success(SourceDescriptor(locale: forced, code: code, origin: .forced))
         }
 
         // 显式指定（非空且非 auto）
@@ -198,30 +227,30 @@ final class DeepLXHandler: Sendable {
             }
             return .success(SourceDescriptor(
                 locale: locale,
-                explicitCode: sourceLang.trimmingCharacters(in: .whitespaces).uppercased(),
-                forcedCode: nil, detectedCode: nil))
+                code: sourceLang.trimmingCharacters(in: .whitespaces).uppercased(),
+                origin: .explicit))
         }
 
-        // auto / 缺省：合并全文检测主导语言（同一请求内文本通常为同一语言）
-        let detectedCode = SourceLanguageDetector.detect(texts.joined(separator: "\n"))
+        // auto / 缺省：合并有文字的条目检测主导语言。全为非文字时直接使用默认输入。
+        let detectedCode = texts.isEmpty ? nil : SourceLanguageDetector.detect(texts.joined(separator: "\n"))
         if let detectedCode, policy.isEnabled(detectedCode),
            let locale = LanguageCodes.localeLanguage(forTargetCode: detectedCode) {
-            return .success(SourceDescriptor(
-                locale: locale, explicitCode: nil, forcedCode: nil, detectedCode: detectedCode))
+            return .success(SourceDescriptor(locale: locale, code: detectedCode, origin: .detected))
         }
+        let fallbackOrigin: SourceDescriptor.Origin = texts.isEmpty ? .nonTextDefault : .fallback
         // 检测失败或检测出的语言不可用 → 回退默认输入语言
         if let fallback = policy.defaultSource, let code = policy.defaultSourceCode {
-            logger.notice("输入语言不可用（检测：\(detectedCode ?? "失败", privacy: .public)），回退默认输入语言 \(code, privacy: .public)")
-            return .success(SourceDescriptor(
-                locale: fallback, explicitCode: nil, forcedCode: code, detectedCode: nil))
+            if !texts.isEmpty {
+                logger.notice("输入语言不可用（检测：\(detectedCode ?? "失败", privacy: .public)），回退默认输入语言 \(code, privacy: .public)")
+            }
+            return .success(SourceDescriptor(locale: fallback, code: code, origin: fallbackOrigin))
         }
         // 未设置默认输入语言：保持存量行为（EN）
         return .success(SourceDescriptor(
-            locale: Locale.Language(identifier: "en"),
-            explicitCode: nil, forcedCode: "EN", detectedCode: nil))
+            locale: Locale.Language(identifier: "en"), code: "EN", origin: fallbackOrigin))
     }
 
-    /// 解析目标语言：强制默认 → auto 规则池 → 缺失回退默认 → 显式指定（校验启用、与源相同回退默认）。
+    /// 解析目标语言：强制默认 → auto 规则池 → 缺失回退默认 → 校验显式目标。
     /// 仅当 target_lang 显式为 auto/AUTO 时进入规则池；缺失/空仍沿用默认输出语言回退。
     private func resolveTargetLocale(
         targetLang: String?, source: SourceDescriptor, rawSource: String?,
@@ -242,7 +271,7 @@ final class DeepLXHandler: Sendable {
             return .success(locale: forced, echo: code)
         }
 
-        // target_lang 显式为 auto/AUTO → 按规则池（自上而下首条命中）决定输出语言
+        // target_lang 显式为 auto/AUTO → 按规则池决定输出语言
         let normalizedTarget = targetLang?.trimmingCharacters(in: .whitespaces).uppercased()
         if normalizedTarget == "AUTO" {
             return resolveAutoTarget(source: source, rawSource: rawSource, policy: policy, rules: rules)
@@ -264,25 +293,26 @@ final class DeepLXHandler: Sendable {
             return .failure("target_lang \"\(targetLang.uppercased())\" is disabled by server configuration")
         }
 
-        // 与源语言相同（minimalIdentifier 比较，与会话池 PairKey 同一规则）→ 回退默认输出
+        // 可本地处理的同语对保留目标；其余沿用旧的同语回退。
         if locale.minimalIdentifier == source.locale.minimalIdentifier,
+           !source.canUseSameLanguageTarget(locale, policy: policy),
+           policy.chineseScriptConversion(source: source.locale, targetCode: targetLang) == nil,
            let fallback = policy.defaultTarget, let code = policy.defaultTargetCode,
            fallback.minimalIdentifier != source.locale.minimalIdentifier {
             logger.notice("输出与输入语言相同，改用默认输出语言 \(code, privacy: .public)")
             return .success(locale: fallback, echo: code)
         }
-        if locale.minimalIdentifier == source.locale.minimalIdentifier {
-            logger.debug("输出与输入语言相同且无可用默认输出，维持原语言对")
-        }
         return .success(locale: locale, echo: targetLang.uppercased())
     }
 
-    /// AUTO 规则池匹配：自上而下取第一条命中；规则池为空 = 使用内置默认规则。
-    /// 命中规则输出与源语言同族时跳过继续向下；全部不命中 → 400。
+    /// AUTO 优先取首个命中的跨语或简繁转换目标，其次取首个可直出的同语目标。
     private func resolveAutoTarget(
         source: SourceDescriptor, rawSource: String?, policy: LanguagePolicy, rules: [AutoTargetRule]
     ) -> TargetResolution {
         let rulePool = rules.isEmpty ? AutoTargetRule.defaultRules() : rules
+        let sourceBase = LanguageCodes.baseCode(of: LanguageCodes.deeplCode(for: source.locale))
+        let sourceFamily = LanguageCodes.ruleFamilyKey(of: source.code)
+        var passthroughTarget: (locale: Locale.Language, echo: String)?
         for rule in rulePool {
             guard let targetLocale = LanguageCodes.localeLanguage(forTargetCode: rule.targetCode),
                   policy.isEnabled(rule.targetCode) else { continue }
@@ -292,15 +322,9 @@ final class DeepLXHandler: Sendable {
             case .any:
                 matched = true
             case .languages:
-                // 候选源：显式指定 / 服务器强制或回退；检测结果仅在规则允许自动判断时参与
-                var candidates: [String] = []
-                if let code = source.explicitCode { candidates.append(code) }
-                if let code = source.forcedCode { candidates.append(code) }
-                if rule.allowAutoDetect, let code = source.detectedCode { candidates.append(code) }
-                matched = candidates.contains { candidate in
-                    rule.languages.contains {
-                        LanguageCodes.ruleFamilyKey(of: $0) == LanguageCodes.ruleFamilyKey(of: candidate)
-                    }
+                // 检测结果仅在规则允许自动判断时参与；服务器回退仍可匹配语言条件。
+                matched = (source.origin != .detected || rule.allowAutoDetect) && rule.languages.contains {
+                    LanguageCodes.ruleFamilyKey(of: $0) == sourceFamily
                 }
             case .pattern:
                 // 直接匹配 source_lang 原始字符串（不做解析）；缺失/空不参与
@@ -316,19 +340,22 @@ final class DeepLXHandler: Sendable {
             }
             guard matched else { continue }
 
-            // 输出与输入属同一基础语族（如中→中简繁互转、英→英区域互转）时
-            // Apple 引擎无翻译空间 → 跳过该规则继续向下，避免必然失败的空转
-            let sourceDeepCode = LanguageCodes.deeplCode(for: source.locale)
-            if LanguageCodes.baseCode(of: rule.targetCode) == LanguageCodes.baseCode(of: sourceDeepCode) {
-                logger.debug("AUTO 规则命中但输出与输入同语族，跳过（规则 \(rule.targetCode, privacy: .public)）")
+            let echo = rule.targetCode.trimmingCharacters(in: .whitespaces).uppercased()
+            if LanguageCodes.baseCode(of: echo) == sourceBase,
+               policy.chineseScriptConversion(source: source.locale, targetCode: echo) == nil {
+                if passthroughTarget == nil, source.canUseSameLanguageTarget(targetLocale, policy: policy) {
+                    passthroughTarget = (targetLocale, echo)
+                }
                 continue
             }
-            let echo = rule.targetCode.trimmingCharacters(in: .whitespaces).uppercased()
             logger.notice("target_lang=auto：源 \(source.resolutionLog, privacy: .public) → 输出 \(echo, privacy: .public)")
             return .success(locale: targetLocale, echo: echo)
         }
+        if let passthroughTarget {
+            return .success(locale: passthroughTarget.locale, echo: passthroughTarget.echo)
+        }
         return .failure(
-            "no auto language rule matched source_lang (\(source.explicitCode ?? source.detectedCode ?? source.forcedCode ?? "?")); check auto language rules in settings")
+            "no auto language rule matched source_lang (\(source.code)); check auto language rules in settings")
     }
 
     // MARK: - 辅助

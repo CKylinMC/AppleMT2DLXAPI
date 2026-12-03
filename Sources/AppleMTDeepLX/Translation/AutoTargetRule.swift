@@ -1,12 +1,12 @@
 import Foundation
 
 /// 自动输出语言规则：请求 target_lang 显式为 auto/AUTO 时，
-/// 按规则池自上而下匹配第一条命中的规则决定输出语言。
+/// 按规则顺序优先匹配跨语或简繁转换目标，同语直出为兜底。
 ///
 /// 条件模式（互斥）：
 /// - any：无条件命中（兜底）
-/// - languages：按“规则族键”匹配解析出的源语言；请求未提供 source_lang 时，
-///   仅当 allowAutoDetect 为 true 且自动检测成功时按检测码参与匹配
+/// - languages：按“规则族键”匹配显式、强制或回退的源语言；
+///   自动检测结果仅在 allowAutoDetect 为 true 时参与匹配
 /// - pattern：正则直接匹配请求 source_lang 的原始字符串（不做规范化解析），
 ///   source_lang 缺失/空时不参与匹配
 struct AutoTargetRule: Codable, Equatable, Identifiable, Sendable {

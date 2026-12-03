@@ -21,7 +21,8 @@ if [[ ${#ARGS[@]} -ge 2 ]]; then CUR="${ARGS[1]}"; fi
 
 RANGE="${PREV:+$PREV..}$CUR"
 
-git log "$RANGE" --pretty=%s | awk -v mode="$MODE" '
+# 提交主题及引用只作为数据，引用不得解释为 git log 选项。
+git log --pretty=%s --end-of-options "$RANGE" -- | awk -v mode="$MODE" '
 function esc(s) {
     gsub(/&/, "\\&amp;", s)
     gsub(/</, "\\&lt;", s)

@@ -29,6 +29,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var forceDefaultSource: Bool = false
     /// 强制使用默认输出语言（忽略请求指定的输出语言）
     var forceDefaultTarget: Bool = false
+    /// 有效源、目标语言相同时返回原文
+    var passthroughSameLanguage: Bool = true
+    /// 中文到中文时按目标码执行本地简繁转换
+    var convertChineseScript: Bool = false
     /// 自动输出语言规则池（target_lang=auto/AUTO 时自上而下匹配）；空 = 使用内置默认规则
     var autoTargetRules: [AutoTargetRule] = []
 
@@ -129,6 +133,8 @@ extension AppSettings {
         defaultTargetCode = try container.decodeIfPresent(String.self, forKey: .defaultTargetCode)
         forceDefaultSource = try container.decodeIfPresent(Bool.self, forKey: .forceDefaultSource) ?? false
         forceDefaultTarget = try container.decodeIfPresent(Bool.self, forKey: .forceDefaultTarget) ?? false
+        passthroughSameLanguage = try container.decodeIfPresent(Bool.self, forKey: .passthroughSameLanguage) ?? true
+        convertChineseScript = try container.decodeIfPresent(Bool.self, forKey: .convertChineseScript) ?? false
         autoTargetRules = try container.decodeIfPresent([AutoTargetRule].self, forKey: .autoTargetRules) ?? []
     }
 }

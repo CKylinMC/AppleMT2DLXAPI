@@ -8,21 +8,22 @@
 | --- | --- | --- |
 | macOS | 26.0+ | Translation 无头会话 API 的硬性要求 |
 | Xcode | 26+ | 需包含 MacOSX 26.0+ SDK |
-| xcodegen | 最新稳定版 | 生成 `.xcodeproj`：`brew install xcodegen` |
+| xcodegen | CI 固定 2.46.0 | 生成 `.xcodeproj`；本地建议使用同版本 |
 
 ## 目录结构与模块职责
 
 ```
 ├── project.yml                      # XcodeGen 工程定义（单一事实来源，含版本号与 Sparkle 依赖）
-├── Makefile                         # generate / build / release / run / clean / bump
+├── Makefile                         # generate / build / test / release / run / clean / bump
 ├── bump                             # 版本管理命令入口（推荐，支持全部参数）
 ├── appcast.xml                      # Sparkle 更新源初始模板（正式内容由 release 分支维护）
 ├── scripts/
 │   ├── bump.sh                      # 版本计算、写入、提交与打 tag
 │   ├── release-notes.sh             # Conventional Commits 分类更新日志
 │   ├── update-appcast.sh            # appcast.xml 条目插入/去重
+│   ├── publish-appcast.sh           # 仅更新 release 分支的 appcast.xml
 │   └── sign-release.sh              # 分发前统一 adhoc 深重签（CI 与本地共用）
-├── .github/workflows/release.yml    # tag 触发的自动发布流水线
+├── .github/workflows/release.yml    # PR 构建验收；受信 tag 签名与发布
 ├── Resources/
 │   ├── Info.plist                   # LSUIElement、版本、zh-Hans
 │   └── Assets.xcassets              # 应用图标
@@ -40,6 +41,7 @@
     ├── Translation/                 # 翻译引擎
     │   ├── LanguageCodes.swift      # DeepL 码 ↔ Locale.Language 映射与校验
     │   ├── LanguagePolicy.swift     # 语言策略：启用列表/默认语言/强制开关
+    │   ├── ChineseScript.swift     # Foundation/ICU 简繁转换
     │   ├── LanguageSupportProbe.swift    # 系统语言包安装状态探测（仅设置界面）
     │   ├── SourceLanguageDetector.swift  # NLLanguageRecognizer 源语言检测
     │   ├── TranslationEngineError.swift  # 带 HTTP 语义的错误类型
@@ -68,6 +70,7 @@
 ```bash
 brew install xcodegen          # 首次
 make build                     # = xcodegen generate + xcodebuild (Debug)
+make test                      # macOS 路由与语言策略回归（无需语言包）
 make release                   # Release 构建
 make run                       # 构建并启动应用
 make clean                     # 清理派生数据与工程文件
@@ -104,6 +107,11 @@ make clean                     # 清理派生数据与工程文件
   检测出的输入语言不可用 → 回退默认输入语言（未设置时保持存量 EN 回退）。
   设置界面的“未安装”标注为按参考语言对探测的启发式提示，运行时权威校验仍在
   `TranslationSessionPool.createSession`。
+- **直出与转换**：鉴权及请求校验沿用原规则。非文字项原样回填并排除在源语言检测之外；
+  全部为非文字时使用已指定或默认的源语言。剩余条目按请求级源语言处理，依次判断中文简繁转换、同语直出或入队翻译。
+  同语直出使用显式指定、有效检测或强制默认的源语言；源语言回退值仍参与 AUTO 语言条件和后续翻译。
+  AUTO 选择首个匹配的跨语或简繁目标，首个可直出的同语目标留作兜底。
+  队列统计仅记录进入调度器的作业，纯直出和纯转换请求跳过调度器。
 - **设置向后兼容**：`AppSettings` 手写 `init(from:)`（extension），新字段
   `decodeIfPresent` + 默认值，旧版 `settings.v1` JSON 缺键不抛错；新增设置字段时
   必须同步扩展手写解码，否则 `SettingsStore` 会静默重置全部配置。
@@ -160,19 +168,24 @@ macOS 自带 GNU Make 3.81 会把 `--` 开头参数当作自身选项，因此�
 默认行为：写入 project.yml → `chore(release): vX.Y.Z` 提交 → 打 tag `vX.Y.Z`。
 防呆：脏工作区拒绝执行、拒绝降级/重复版本、tag 已存在报错。
 
+通过 PR 更新版本时，用 `./bump minor --no-commit --no-tag`（补丁版把 `minor` 换成 `patch`）。
+审核合并后，在远端 `main` 上对应的发布提交创建 tag，只推送本次版本的 tag。
+
 ### 发布流水线（GitHub Actions）
 
-推送 tag `vX.Y.Z`（或 `vX.Y.Z-beta.N`）后 `.github/workflows/release.yml` 自动执行：
+PR 在只读作业中运行回归、Release 构建、ad-hoc 重签、启动自检和打包。发布 tag
+`vX.Y.Z`（或 `vX.Y.Z-beta.N`）还需指向 `main` 历史中的提交，并和 `project.yml` 版本一致。
 
-1. 校验 tag 格式与 project.yml 版本一致性
-2. `make release` 构建 → `scripts/sign-release.sh` 统一 adhoc 深重签 → 启动自检（真实启动判活，
-   拦截 dyld 拒绝加载的坏包）
-3. `ditto` 打包 zip，用 Sparkle `sign_update` EdDSA 签名
-4. 按 Conventional Commits 生成分类更新日志（feat→新增功能 / fix→问题修复 /
-   perf→性能优化 / 其余→其他）
-5. 创建 GitHub Release（tag 带后缀时标记 prerelease）
-6. 更新 `appcast.xml`（beta 条目带 `sparkle:channel="beta"`）并推送到专用 `release` 孤儿分支
-   （仅存 appcast.xml，首次发布自动创建，不污染 main）
+单独的发布作业按归档 ID 下载本次制品并校验摘要。Sparkle 签名密钥仅注入签名步骤，
+由标准输入传给 `sign_update`。随后创建 GitHub Release，并只更新 `release` 分支的
+`appcast.xml`；该分支的其他文件会使 feed 更新停止。Beta 版本同时标记为预发布和 `beta` 通道。
+
+**更新依赖时同批审查版本与校验值。** Actions 固定完整提交 SHA，Xcode 固定为 runner
+上的 26.6，XcodeGen 归档和 Sparkle 签名工具均在解压前验证上游 SHA-256。升级 Sparkle
+时同步更新 `project.yml` 的提交和工作流中的签名工具版本及摘要。
+
+仓库管理员可用 GitHub 规则集保护 `main` 与 `v*` 标签，限制发布者，并强制 Actions 使用完整 SHA。
+这些权限规则在 GitHub 仓库设置中管理。
 
 ### Sparkle 密钥（一次性配置）
 
@@ -196,8 +209,8 @@ gh release delete vX.Y.Z --yes --cleanup-tag             # 删 Release 与资产
 
 ### Sparkle 集成要点
 
-- SPM 依赖钉死于 `project.yml`（`exactVersion`）：`*.xcodeproj` 被 gitignore，
-  Package.resolved 无法提交，靠钉版保证 CI 可复现。
+- `project.yml` 用完整提交锁定 Sparkle；该提交的 SwiftPM 清单固定框架归档的 SHA-256。
+  `*.xcodeproj` 和生成的 `Package.resolved` 仍为本地产物。
 - `SPUStandardUpdaterController` 是 ObjC 类（不符合 Observable），经 `UpdaterAccess`
   （`@Observable` 包装）注入 SwiftUI 环境；通道代理按 `receiveBetaUpdates`
   偏好返回允许通道（刻意存于 Sparkle 自带 UserDefaults，不进 AppSettings）。
@@ -224,6 +237,10 @@ gh release delete vX.Y.Z --yes --cleanup-tag             # 删 Release 与资产
 - 开机自启动要求应用位于稳定路径（/Applications），构建目录下注册不可靠。
 
 ## 测试用例清单
+
+`make test` 使用替身翻译器验证三条路由的判定、批次回填和设置兼容。
+`bash Tests/release-scripts.sh` 在临时 Git 仓库验证版本读写、日志转义和 feed 发布。
+打开「设置 → 翻译」，在服务运行中切换两个开关，用例 15 和 19 可验证下一条请求即时生效；用例 20 验证跨语翻译与批次回填。
 
 服务启动后逐项执行（默认未开鉴权）：
 
@@ -295,9 +312,9 @@ curl -s $BASE/translate -H 'Content-Type: application/json' \
   -d '{"text":"Hello world","source_lang":"EN"}'                            # 200，目标为 ZH
 curl -s $BASE/v2/translate -d 'text=Hello&source_lang=EN'                   # form 同上
 
-# 15. 输出与输入相同（已设默认输出 ZH）
+# 15. 同语请求（已设默认输出 ZH）：默认返回原文，关闭同语原样返回后改为 ZH
 curl -s $BASE/translate -H 'Content-Type: application/json' \
-  -d '{"text":"Hello world","source_lang":"EN","target_lang":"EN"}'         # 200，目标改判为 ZH
+  -d '{"text":"Hello world","source_lang":"EN","target_lang":"EN"}'
 
 # 16. 启用列表（仅启用 ZH，其余禁用后）
 curl -s $BASE/translate -H 'Content-Type: application/json' \
@@ -313,6 +330,10 @@ curl -s $BASE/translate -H 'Content-Type: application/json' \
 curl -s $BASE/translate -H 'Content-Type: application/json' \
   -d '{"text":"Hello","target_lang":"DE"}'                                  # 响应 target_lang 为默认输出
 
-# 19. 存量兼容（恢复默认设置：全不勾选、默认语言未设置、开关关闭）
-# 用例 1–13 结果应与未启用本功能时逐字节一致（省略 target_lang 仍 400）
+# 19. 简繁转换（恢复默认语言与强制开关；开启「中文简繁转换」）
+curl -s $BASE/v1/translate -H 'Content-Type: application/json' \
+  -d '{"text":"繁體中文","source_lang":"ZH","target_lang":"ZH"}'            # 200，返回「繁体中文」
+
+# 20. 混合批次（源、目标为已安装的跨语语言对）：数字与符号保留原位，仅 Hello 翻译
+curl -s $BASE/v2/translate -d 'text=123&text=Hello&text=%21%21&source_lang=EN&target_lang=ZH'
 ```

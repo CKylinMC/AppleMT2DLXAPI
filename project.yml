@@ -7,12 +7,12 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.1.4"
-    CURRENT_PROJECT_VERSION: "10"
+    MARKETING_VERSION: "1.2.0"
+    CURRENT_PROJECT_VERSION: "11"
 packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle
-    from: "2.9.6"
+    revision: ac2def288cbff5cfc7df3ffef6abdf45b72bcb0a # 2.9.6
 targets:
   AppleMTDeepLX:
     type: application
@@ -23,6 +23,9 @@ targets:
       - path: Resources/Icons/AppIcon.icon
     dependencies:
       - package: Sparkle
+    scheme:
+      testTargets:
+        - AppleMTDeepLXTests
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: in.ckyl.applemtdeeplx
@@ -33,3 +36,14 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Resources/Info.plist
         ENABLE_APP_SANDBOX: NO
+  AppleMTDeepLXTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/AppleMTDeepLXTests
+      - path: Sources/AppleMTDeepLX
+        excludes: [App, UI]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
