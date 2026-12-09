@@ -1,7 +1,7 @@
 import Foundation
 
 /// 翻译引擎统一错误类型，携带 DeepLX 语义的 HTTP 状态码。
-enum TranslationEngineError: Error, Sendable {
+enum TranslationEngineError: LocalizedError, Sendable {
     /// 语言对不受支持（语言码非法或框架不支持）→ 400
     case unsupportedPair(message: String)
     /// 语言包尚未下载安装 → 503
@@ -17,6 +17,8 @@ enum TranslationEngineError: Error, Sendable {
 }
 
 extension TranslationEngineError {
+    var errorDescription: String? { userMessage }
+
     var httpStatus: Int {
         switch self {
         case .unsupportedPair: 400

@@ -68,15 +68,19 @@ enum LanguageCodes {
 
     /// Locale.Language → DeepL 码（无法识别时回退 EN）。
     static func deeplCode(for language: Locale.Language) -> String {
-        var identifier = language.languageCode?.identifier ?? "en"
+        mappedDeepLCode(for: language) ?? "EN"
+    }
+
+    static func mappedDeepLCode(for language: Locale.Language) -> String? {
+        guard let base = language.languageCode?.identifier else { return nil }
+        var identifier = base
         if let region = language.region?.identifier {
             identifier += "-\(region)"
         } else if let script = language.script?.identifier {
             identifier += "-\(script)"
         }
         if let exact = fromLocaleIdentifier[identifier] { return exact }
-        if let base = fromLocaleIdentifier[language.languageCode?.identifier ?? ""] { return base }
-        return "EN"
+        return fromLocaleIdentifier[base]
     }
 
     /// 用于 400 错误信息的合法码清单。

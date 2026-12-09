@@ -266,7 +266,7 @@ struct TranslationFlowTests {
         let handler = DeepLXHandler(store: store) { texts, source, target in
             try await engine.translate(texts, source: source, target: target)
         }
-        try await run(store, Router(handler: handler, authGuard: AuthGuard(store: store)), engine)
+        try await run(store, Router(handler: handler, authGuard: AuthGuard()), engine)
     }
 
     private func post(

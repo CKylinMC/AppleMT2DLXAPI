@@ -8,12 +8,14 @@
 | --- | --- | --- |
 | macOS | 26.0+ | Translation 无头会话 API 的硬性要求 |
 | Xcode | 26+ | 需包含 MacOSX 26.0+ SDK |
+| Metal Toolchain | 与 Xcode 对应 | 编译 LLMMT 所带的 MLX Metal 着色器 |
 | xcodegen | CI 固定 2.46.0 | 生成 `.xcodeproj`；本地建议使用同版本 |
 
 ## 目录结构与模块职责
 
 ```
-├── project.yml                      # XcodeGen 工程定义（单一事实来源，含版本号与 Sparkle 依赖）
+├── project.yml                      # XcodeGen 工程定义（版本、依赖与辅助进程打包）
+├── Package.resolved                 # Swift 包直接及传递依赖的锁定版本
 ├── Makefile                         # generate / build / test / release / run / clean / bump
 ├── bump                             # 版本管理命令入口（推荐，支持全部参数）
 ├── appcast.xml                      # Sparkle 更新源初始模板（正式内容由 release 分支维护）
@@ -27,6 +29,8 @@
 ├── Resources/
 │   ├── Info.plist                   # LSUIElement、版本、zh-Hans
 │   └── Assets.xcassets              # 应用图标
+├── Sources/LLMMTWorker/             # 仅辅助进程链接 Swift MLX 和分词器
+├── Sources/LLMMTShared/             # 标准输入/输出的结构化请求、结果
 └── Sources/AppleMTDeepLX/
     ├── App/                         # 入口与编排
     │   ├── AppleMTDeepLXApp.swift   # @main：MenuBarExtra（label 叠加服务状态圆点）
@@ -47,7 +51,8 @@
     │   ├── TranslationEngineError.swift  # 带 HTTP 语义的错误类型
     │   ├── TranslationSessionPool.swift  # 会话池（LRU 8 对 / 空闲 10 分钟）
     │   ├── TranslationSession+Sendable.swift
-    │   └── TranslationScheduler.swift    # 并发上限 + FIFO 队列 + 超时 + 合批
+    │   ├── TranslationScheduler.swift    # AppleMT 并发、FIFO 队列、超时与合批
+    │   └── LLM/                         # LLMMT 切换、模型存储、队列、翻译与格式保护
     ├── Server/                      # HTTP 服务（Network.framework）
     │   ├── HTTPMessage.swift        # 请求/响应模型与序列化
     │   ├── HTTPParser.swift         # 增量状态机解析器
@@ -69,6 +74,8 @@
 
 ```bash
 brew install xcodegen          # 首次
+xcodebuild -showComponent MetalToolchain
+# 缺少 Metal 组件时运行：xcodebuild -downloadComponent MetalToolchain
 make build                     # = xcodegen generate + xcodebuild (Debug)
 make test                      # macOS 路由与语言策略回归（无需语言包）
 make release                   # Release 构建
@@ -88,7 +95,8 @@ make clean                     # 清理派生数据与工程文件
   log stream --predicate 'subsystem == "in.ckyl.applemtdeeplx"' --info --debug
   ```
 - 首次翻译新语言对时系统可能弹出语言包下载授权，属预期行为。
-- 修改 `project.yml` 后需重新 `make generate`。
+- 修改 `project.yml` 后需重新 `make generate`。该命令将仓库的 `Package.resolved` 带入生成的工程；
+  更新依赖时同步更新锁文件。
 
 ## 关键实现约定
 
@@ -99,8 +107,8 @@ make clean                     # 清理派生数据与工程文件
 - **合批**：出队时合并队头连续同语言对作业（≤16 条文本）为一次 `translations(from:)`。
 - **端口回写防环**：自动选端口成功后先更新 `appliedServerSnapshot` 再回写设置，
   避免 `onChange` 触发重复重启（见 `AppState.applyServerState`）。
-- **语言策略**：启用列表/默认语言/强制开关由 `LanguagePolicy` 集中承载，在
-  `DeepLXHandler.translateAndRespond` 单点解析；请求级生效，变更无需重启服务、
+- **AppleMT 语言策略**：启用列表/默认语言/强制开关由 `LanguagePolicy` 集中承载，在
+  `DeepLXHandler.runAppleMT` 解析；请求级生效，变更无需重启服务、
   不重建会话池（不在 `serverEquals` 字段内）。`enabledLanguages` 空集 = 全部启用；
   “相同语言”比较统一用 `Locale.Language.minimalIdentifier`（与会话池 PairKey 一致）；
   启用匹配按基础语言码两级规则（启用 EN 覆盖 EN-US）。显式请求被禁用语言 → 400；
@@ -115,6 +123,14 @@ make clean                     # 清理派生数据与工程文件
 - **设置向后兼容**：`AppSettings` 手写 `init(from:)`（extension），新字段
   `decodeIfPresent` + 默认值，旧版 `settings.v1` JSON 缺键不抛错；新增设置字段时
   必须同步扩展手写解码，否则 `SettingsStore` 会静默重置全部配置。
+
+### LLMMT 的本地模型与请求生命周期
+
+- 引擎偏好、准备暂停状态和术语规则分别保存在独立的 UserDefaults 键。保持 `settings.v1` 中的 AppleMT 和服务字段不变。选中 LLMMT 后，准备完成前继续用 AppleMT；HTTP 请求捕获实际引擎、鉴权、超时和规则快照。
+- 固定模型清单下载到应用支持目录的暂存路径，校验大小和 SHA-256 后原子安装。模型与 Swift MLX 运行时分别版本化；程序包只包含运行时。现行路径为 `~/Library/Application Support/AppleMTDeepLX/Models/`。
+- 模型辅助进程由 LLMMT 队列按需启动。Swift 处理段落、原始 HTML/Markdown 标记、代码片段、换行、`%%` 与占位符。单个作业超时后会停止辅助进程；空闲 30 秒、切回 AppleMT 后也会卸载。模型输出和提示均不写入普通日志。
+- 最多 64 条术语和条件规则，单字段 1024 字节，正则最多 256 字节、每分支至多一个可变重复。匹配仅扫描当前段的可译正文；超过 4096 个 UTF-16 单元时跳过本段匹配。提示预算优先保留术语、条件、全局提示，最后补入相邻段上下文；输入仍超出模型限制时返回 503。
+- `make test` 不依赖模型。验证已下载权重时，可运行 `python3 Tests/llm-runtime-benchmark.py <模型目录> --worker <LLMMTWorker 路径>`；省略 `--worker` 用固定的 Python 模型库做开发对照。首译使用确定性生成，格式校验失败才采样重试；`--sample-long` 可单独测重试的生成速度。
 
 ## 打包与分发
 

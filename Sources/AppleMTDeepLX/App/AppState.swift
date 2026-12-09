@@ -9,6 +9,8 @@ final class AppState {
     let store: SettingsStore
     let stats: ServerStats
     let scheduler: TranslationScheduler
+    let llm: LLMController
+    let handler: DeepLXHandler
     let server: HTTPServer
 
     /// 当前服务状态（供 UI 展示）
@@ -29,8 +31,9 @@ final class AppState {
         let stats = ServerStats()
         let pool = TranslationSessionPool()
         let scheduler = TranslationScheduler(pool: pool, stats: stats)
-        let handler = DeepLXHandler(scheduler: scheduler, store: store)
-        let authGuard = AuthGuard(store: store)
+        let llm = LLMController(stats: stats)
+        let handler = DeepLXHandler(scheduler: scheduler, store: store, llm: llm)
+        let authGuard = AuthGuard()
         let router = Router(handler: handler, authGuard: authGuard)
         let server = HTTPServer(router: router)
 
@@ -38,6 +41,8 @@ final class AppState {
         self.stats = stats
         self.pool = pool
         self.scheduler = scheduler
+        self.llm = llm
+        self.handler = handler
         self.server = server
 
         server.onStateChange = { [weak self] state in
@@ -53,6 +58,7 @@ final class AppState {
         if store.settings.serviceEnabled {
             startServer(with: store.settings)
         }
+        llm.restoreSelection()
     }
 
     // MARK: - 对外操作
@@ -90,8 +96,9 @@ final class AppState {
 
     /// 立刻清空翻译队列：排队中的请求以 429 终止（在途批次不受影响）。
     func clearQueue() {
-        Task { [scheduler] in
+        Task { [scheduler, llm] in
             await scheduler.clearQueue()
+            await llm.clearQueue()
         }
     }
 
@@ -120,8 +127,9 @@ final class AppState {
     private func startServer(with settings: AppSettings) {
         // 服务重启语义：除计数（ServerStats）外全部重置——清空排队与在途作业、
         // 重置并发槽位与翻译会话池，使服务以干净状态启动
-        Task { [scheduler] in
+        Task { [scheduler, llm] in
             await scheduler.resetAll()
+            await llm.resetQueue()
         }
         appliedServerSnapshot = settings
         serverState = .stopped

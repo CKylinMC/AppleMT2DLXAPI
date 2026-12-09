@@ -18,6 +18,7 @@ final class HTTPConnection: @unchecked Sendable {
     private let parser = HTTPRequestParser()
     private let onClosed: @Sendable (HTTPConnection) -> Void
     private var watchdog: DispatchWorkItem?
+    private var requestTask: Task<Void, Never>?
     private var headerComplete = false
     private var closed = false
 
@@ -114,10 +115,11 @@ final class HTTPConnection: @unchecked Sendable {
     }
 
     private func handleRequest(_ request: HTTPRequest, keepAlive: Bool) {
-        Task { [router, weak self] in
+        requestTask = Task { [router, weak self] in
             let response = await router.handle(request)
             guard let self else { return }
             self.queue.async {
+                self.requestTask = nil
                 self.write(response: response, keepAlive: keepAlive)
             }
         }
@@ -142,6 +144,8 @@ final class HTTPConnection: @unchecked Sendable {
         closed = true
         watchdog?.cancel()
         watchdog = nil
+        requestTask?.cancel()
+        requestTask = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
         onClosed(self)
