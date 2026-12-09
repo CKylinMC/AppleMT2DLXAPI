@@ -42,7 +42,7 @@ final class DeepLXHandler: Sendable {
 
     /// DeepLX free / v1 端点（单文本）。
     func handleFreeTranslate(
-        _ request: HTTPRequest, authGuard: AuthGuard, method: String
+        _ request: HTTPRequest, authGuard: AuthGuard, method: String, monitor: Router.StartDisconnectMonitoring?
     ) async -> HTTPResponse {
         let snapshot = await snapshot()
         defer { release(snapshot) }
@@ -57,7 +57,7 @@ final class DeepLXHandler: Sendable {
         }
 
         return await translateAndRespond(
-            texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot
+            texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot, monitor: monitor
         ) { results, targetEcho in
             let result = results[0]
             return FreeTranslateResponse(
@@ -72,7 +72,7 @@ final class DeepLXHandler: Sendable {
 
     /// DeepL 官方 v2 端点（文本数组，JSON 或 form-urlencoded）。
     func handleV2Translate(
-        _ request: HTTPRequest, authGuard: AuthGuard
+        _ request: HTTPRequest, authGuard: AuthGuard, monitor: Router.StartDisconnectMonitoring?
     ) async -> HTTPResponse {
         let snapshot = await snapshot()
         defer { release(snapshot) }
@@ -89,7 +89,7 @@ final class DeepLXHandler: Sendable {
         }
 
         return await translateAndRespond(
-            texts: dto.text, sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot
+            texts: dto.text, sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot, monitor: monitor
         ) { results, _ in
             V2TranslateResponse(translations: results.map {
                 V2TranslationItem(detected_source_language: $0.detectedSourceCode, text: $0.text)
@@ -111,8 +111,7 @@ final class DeepLXHandler: Sendable {
 
     private func snapshot() async -> RequestSnapshot {
         await MainActor.run {
-            let settings = store.settings
-            return RequestSnapshot(settings: settings, llm: llm?.acquire(timeout: settings.timeoutSeconds))
+            RequestSnapshot(settings: store.settings, llm: llm?.acquire())
         }
     }
 
@@ -141,11 +140,12 @@ final class DeepLXHandler: Sendable {
         sourceLang: String?,
         targetLang: String?,
         snapshot: RequestSnapshot,
+        monitor: Router.StartDisconnectMonitoring?,
         buildPayload: ([TranslationResult], _ targetEcho: String) -> Payload
     ) async -> HTTPResponse {
         do {
             let (translation, targetEcho) = try await runTranslation(
-                texts: texts, sourceLang: sourceLang, targetLang: targetLang, snapshot: snapshot)
+                texts: texts, sourceLang: sourceLang, targetLang: targetLang, snapshot: snapshot, monitor: monitor)
             return .jsonEncoded(buildPayload(translation.results, targetEcho))
         } catch let invalid as InvalidRequest {
             return errorResponse(400, invalid.message)
@@ -160,12 +160,12 @@ final class DeepLXHandler: Sendable {
 
     private func runTranslation(
         texts: [String], sourceLang: String?, targetLang: String?, snapshot: RequestSnapshot,
-        includeDiagnostics: Bool = false
+        includeDiagnostics: Bool = false, monitor: Router.StartDisconnectMonitoring? = nil
     ) async throws -> (LLMTranslation, String) {
         if let context = snapshot.llm {
             return try await runLLM(
                 texts: texts, sourceLang: sourceLang, targetLang: targetLang, context: context,
-                includeDiagnostics: includeDiagnostics)
+                includeDiagnostics: includeDiagnostics, monitor: monitor)
         }
         return try await runAppleMT(texts: texts, sourceLang: sourceLang, targetLang: targetLang, settings: snapshot.settings)
     }
@@ -217,7 +217,7 @@ final class DeepLXHandler: Sendable {
 
     private func runLLM(
         texts: [String], sourceLang: String?, targetLang: String?, context: LLMRequestContext,
-        includeDiagnostics: Bool
+        includeDiagnostics: Bool, monitor: Router.StartDisconnectMonitoring?
     ) async throws -> (LLMTranslation, String) {
         guard LanguageCodes.isValidSourceCode(sourceLang) else {
             throw InvalidRequest(message: "unsupported source_lang \"\(sourceLang ?? "")\"; \(LanguageCodes.validCodesMessage)")
@@ -238,23 +238,19 @@ final class DeepLXHandler: Sendable {
             target = language
         }
 
-        guard !Task.isCancelled, context.deadline > .now else { throw TranslationEngineError.timeout }
-        let documents = try texts.map {
-            try LLMPipeline.plan($0, explicitSource: source, target: target)
-        }
-        let work: LLMQueue.Work = {
-            do {
-                return try await LLMPipeline.translate(
-                    documents, target: target, rules: context.rules,
-                    includeDiagnostics: includeDiagnostics, generate: context.queue.generate)
-            } catch is CancellationError {
-                throw TranslationEngineError.timeout
+        try await monitor?()
+        let modelSource = context.passExplicitSource ? source.flatMap(LLMLanguage.init(code:)) : nil
+        let translation = try await context.queue.submit(timing: context.timing, counted: !includeDiagnostics) { execution in
+            let documents = try texts.map {
+                try LLMPipeline.plan($0, explicitSource: source, target: target, checkCancellation: execution.check)
+            }
+            return try await LLMPipeline.translate(
+                documents, target: target, rules: context.rules, includeDiagnostics: includeDiagnostics,
+                modelSource: modelSource, checkCancellation: execution.check
+            ) { request in
+                try await context.queue.generate(request, execution)
             }
         }
-        let translation = try await documents.contains(where: \.needsModel)
-            ? context.queue.submit(deadline: context.deadline, counted: !includeDiagnostics, work: work)
-            : work()
-        guard context.deadline > .now else { throw TranslationEngineError.timeout }
         return (translation, target.code)
     }
 

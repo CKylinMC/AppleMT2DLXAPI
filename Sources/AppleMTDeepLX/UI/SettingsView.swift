@@ -67,8 +67,7 @@ struct SettingsView: View {
                     if appState.llm.selected == .apple {
                         translationSection
                     } else {
-                        LLMSettingsSections(
-                            controller: appState.llm, handler: appState.handler, timeout: binding(\.timeoutSeconds))
+                        LLMSettingsSections(controller: appState.llm, handler: appState.handler)
                     }
                 case .language:
                     languageSection

@@ -82,3 +82,11 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_IDENTITY: "-"
+schemes:
+  AppleMTDeepLXTests:
+    build:
+      targets:
+        AppleMTDeepLXTests: [test]
+    test:
+      targets:
+        - AppleMTDeepLXTests

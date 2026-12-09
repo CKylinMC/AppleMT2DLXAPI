@@ -1,9 +1,8 @@
 import SwiftUI
 
 struct LLMSettingsSections: View {
-    let controller: LLMController
+    @Bindable var controller: LLMController
     let handler: DeepLXHandler
-    @Binding var timeout: Double
 
     @State private var confirmDelete = false
     @State private var showRules = false
@@ -15,6 +14,7 @@ struct LLMSettingsSections: View {
             LabeledContent("默认输出", value: controller.systemTarget.map {
                 "系统语言（\(LanguageCodes.displayName(for: $0.code) == $0.code ? $0.name : LanguageCodes.displayName(for: $0.code))）"
             } ?? "请在客户端指定目标语")
+            Toggle("向模型传递显式源语言", isOn: $controller.passExplicitSource)
             LabeledContent("已保存规则") {
                 Text("\(controller.rules.glossary.count) 条术语 · \(controller.rules.conditions.count) 条条件提示")
                     .foregroundStyle(.secondary)
@@ -28,9 +28,12 @@ struct LLMSettingsSections: View {
             }
         }
         Section("翻译队列") {
-            LabeledContent("并发任务数", value: "1")
-            Stepper("翻译超时：\(Int(timeout)) 秒", value: $timeout, in: 1...60, step: 1)
-            Text("超时包含排队和首次载入。空闲 30 秒后卸载模型。")
+            LabeledContent("队列容量", value: "1 个执行 · 最多 \(LLMQueue.defaultQueueLimit) 个等待")
+            Stepper("排队超时：\(controller.queueTimeoutSeconds) 秒",
+                    value: $controller.queueTimeoutSeconds, in: LLMController.timeoutRange)
+            Stepper("执行超时：\(controller.executionTimeoutSeconds) 秒",
+                    value: $controller.executionTimeoutSeconds, in: LLMController.timeoutRange)
+            Text("执行时限从出队起算，含预处理、模型载入和重试。空闲 30 秒后卸载模型。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .sheet(isPresented: $showRules) {

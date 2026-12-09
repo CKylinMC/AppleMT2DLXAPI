@@ -11,6 +11,8 @@ final class HTTPConnection: @unchecked Sendable {
     private static let headerTimeout: TimeInterval = 5
     private static let maxReceiveChunk = 65_536
 
+    private enum Phase { case reading, handling, writing }
+
     private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "HTTPConn")
     private let connection: NWConnection
     private let router: Router
@@ -20,6 +22,10 @@ final class HTTPConnection: @unchecked Sendable {
     private var watchdog: DispatchWorkItem?
     private var requestTask: Task<Void, Never>?
     private var headerComplete = false
+    private var phase = Phase.reading
+    private var receiving = false
+    private var readEnded = false
+    private var monitoringDisconnect = false
     private var closed = false
 
     init(
@@ -73,10 +79,31 @@ final class HTTPConnection: @unchecked Sendable {
     }
 
     private func receive() {
-        guard !closed else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: Self.maxReceiveChunk) {
+        guard !closed, !receiving, !readEnded else { return }
+        let limit: Int
+        switch phase {
+        case .reading: limit = Self.maxReceiveChunk
+        case .handling where monitoringDisconnect:
+            limit = min(Self.maxReceiveChunk, parser.remainingCapacity)
+        default: return
+        }
+        guard limit > 0 else { return }
+        receiving = true
+        connection.receive(minimumIncompleteLength: 1, maximumLength: limit) {
             [weak self] data, _, isComplete, error in
-            guard let self else { return }
+            guard let self, !self.closed else { return }
+            self.receiving = false
+            self.readEnded = isComplete || error != nil
+
+            if self.monitoringDisconnect, self.readEnded {
+                self.teardown()
+                return
+            }
+            if self.phase != .reading {
+                if let data { self.parser.bufferPending(data) }
+                self.receive()
+                return
+            }
 
             if let data, !data.isEmpty {
                 switch self.parser.append(data) {
@@ -93,7 +120,7 @@ final class HTTPConnection: @unchecked Sendable {
                 }
             }
 
-            if error != nil || isComplete {
+            if self.readEnded {
                 self.teardown()
                 return
             }
@@ -104,19 +131,24 @@ final class HTTPConnection: @unchecked Sendable {
     /// 响应写完后继续处理管道化请求或等待新数据。
     private func continueReading() {
         guard !closed else { return }
+        phase = .reading
         switch parser.append(Data()) {
         case .request(let request, let keepAlive):
             handleRequest(request, keepAlive: keepAlive)
         case .failure(let response):
             write(response: response, keepAlive: false)
         case .needMore:
-            receive()
+            if readEnded { teardown() } else { receive() }
         }
     }
 
     private func handleRequest(_ request: HTTPRequest, keepAlive: Bool) {
+        phase = .handling
         requestTask = Task { [router, weak self] in
-            let response = await router.handle(request)
+            let response = await router.handle(request) { [weak self] in
+                guard let self else { throw TranslationEngineError.timeout }
+                try await self.startDisconnectMonitoring()
+            }
             guard let self else { return }
             self.queue.async {
                 self.requestTask = nil
@@ -125,8 +157,27 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
+    /// 仅在 LLMMT 完成鉴权和校验后开启。HTTP Connection: close 仍正常写完响应。
+    private func startDisconnectMonitoring() async throws {
+        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, any Error>) in
+            queue.async {
+                guard !self.closed, !self.readEnded else {
+                    self.teardown()
+                    ready.resume(throwing: TranslationEngineError.timeout)
+                    return
+                }
+                self.watchdog?.cancel()
+                self.monitoringDisconnect = true
+                self.receive()
+                ready.resume()
+            }
+        }
+    }
+
     private func write(response: HTTPResponse, keepAlive: Bool) {
         guard !closed else { return }
+        phase = .writing
+        monitoringDisconnect = false
         let payload = response.serialized(keepAlive: keepAlive)
         connection.send(content: payload, completion: .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }

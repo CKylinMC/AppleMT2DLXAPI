@@ -27,9 +27,9 @@ actor LLMWorkerClient {
         self.model = model
     }
 
-    func generate(_ request: LLMWorkerRequest) async throws -> LLMWorkerReply {
+    func generate(_ request: LLMWorkerRequest, _ execution: LLMQueue.Execution) async throws -> LLMWorkerReply {
         if child?.closing == true { await waitForExit() }
-        try Task.checkCancellation()
+        try execution.check()
         guard pending == nil else { throw Self.workerError }
         if request.prompt.utf8.count > 24_576 { return LLMWorkerReply(stop: .inputTooLong) }
         let child = try child ?? launch()
@@ -37,16 +37,13 @@ actor LLMWorkerClient {
         let data = try JSONEncoder().encode(request) + Data([10])
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                guard !Task.isCancelled else {
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
                 pending = Pending(id: requestID, reply: continuation)
                 Task.detached { [input = child.input] in
                     do {
+                        try execution.check()
                         try input.write(contentsOf: data)
                     } catch {
-                        await self.cancel(id: requestID, error: Self.workerError)
+                        await self.cancel(id: requestID, error: error as? TranslationEngineError ?? Self.workerError)
                     }
                 }
             }

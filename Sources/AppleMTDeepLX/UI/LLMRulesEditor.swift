@@ -32,7 +32,7 @@ struct LLMRulesEditor: View {
                     }
                     Button("添加术语…") { editor = RuleDraft(LLMRules.GlossaryRule()) }
                         .disabled(isFull)
-                    Text("只将命中当前段的术语交给模型。重叠时优先采用靠前的词条。")
+                    Text("每条命中的术语列出本段所有不同的词面。提示预算有限，靠前的词条优先加入。")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("全局提示词") {
@@ -268,6 +268,10 @@ private struct LLMRuleDetail: View {
             Text("不限").tag(String?.none)
             ForEach(LanguageCodes.validTargetCodes, id: \.self) { code in
                 Text(LanguageCodes.displayName(for: code) + " · " + code).tag(String?.some(code))
+                if draft.kind == .term, let wildcard = LLMRules.LanguageRange.regionalWildcard(for: code) {
+                    Text(LanguageCodes.displayName(for: code) + "（已指定地区） · " + wildcard)
+                        .tag(String?.some(wildcard))
+                }
             }
         }
     }

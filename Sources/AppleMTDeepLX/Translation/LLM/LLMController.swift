@@ -12,7 +12,8 @@ struct LLMRequestContext: Sendable {
     let queue: LLMQueue
     let rules: LLMRules.Compiled
     let preferredLanguages: [String]
-    let deadline: ContinuousClock.Instant
+    let passExplicitSource: Bool
+    let timing: LLMQueue.Timing
 }
 
 /// 唯一的引擎切换状态机。只有实际引擎为 LLMMT 时才发放请求快照。
@@ -35,12 +36,25 @@ final class LLMController {
     private static let preferenceKey = "translation.engine"
     private static let pauseKey = "translation.llm.paused"
     private static let rulesKey = "translation.llm.rules.v1"
+    private static let explicitSourceKey = "translation.llm.passExplicitSource"
+    private static let queueTimeoutKey = "translation.llm.queueTimeout"
+    private static let executionTimeoutKey = "translation.llm.executionTimeout"
+    static let timeoutRange = 1...60
 
     private(set) var selected: TranslationBackend
     private(set) var actual: TranslationBackend = .apple
     private(set) var phase: Phase = .inactive
     private(set) var rules = LLMRules()
     private(set) var ruleLoadIssue: String?
+    var passExplicitSource: Bool {
+        didSet { defaults.set(passExplicitSource, forKey: Self.explicitSourceKey) }
+    }
+    var queueTimeoutSeconds: Int {
+        didSet { defaults.set(queueTimeoutSeconds, forKey: Self.queueTimeoutKey) }
+    }
+    var executionTimeoutSeconds: Int {
+        didSet { defaults.set(executionTimeoutSeconds, forKey: Self.executionTimeoutKey) }
+    }
     let available: Bool
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -64,11 +78,16 @@ final class LLMController {
         #if arch(arm64)
         available = true
         #else
-        available = false
+        available = prepare != nil && makeQueue != nil
         #endif
         self.defaults = defaults
         self.modelStore = modelStore
         self.languages = languages
+        passExplicitSource = defaults.bool(forKey: Self.explicitSourceKey)
+        let wait = defaults.integer(forKey: Self.queueTimeoutKey)
+        let execution = defaults.integer(forKey: Self.executionTimeoutKey)
+        queueTimeoutSeconds = Self.timeoutRange.contains(wait) ? wait : 10
+        executionTimeoutSeconds = Self.timeoutRange.contains(execution) ? execution : 30
         self.prepare = prepare ?? { try await modelStore.prepare(progress: $0) }
         self.makeQueue = makeQueue ?? { model in
             let worker = LLMWorkerClient(
@@ -156,12 +175,13 @@ final class LLMController {
         ruleLoadIssue = nil
     }
 
-    func acquire(timeout: Double) -> LLMRequestContext? {
+    func acquire() -> LLMRequestContext? {
         guard actual == .llm, let queue else { return nil }
         leases += 1
         return LLMRequestContext(
             queue: queue, rules: compiled, preferredLanguages: languages(),
-            deadline: ContinuousClock.now.advanced(by: .seconds(timeout)))
+            passExplicitSource: passExplicitSource,
+            timing: .translation(wait: .seconds(queueTimeoutSeconds), execution: .seconds(executionTimeoutSeconds)))
     }
 
     func release() {
@@ -194,10 +214,10 @@ final class LLMController {
                 phase = .testing
                 let session = queue ?? makeQueue(directory)
                 queue = session
-                _ = try await session.submit(deadline: .now + .seconds(25), counted: false) {
+                _ = try await session.submit(timing: .total(.seconds(25)), counted: false) { execution in
                     let reply = try await session.generate(LLMWorkerRequest(
                         prompt: LLMPipeline.instruction(for: LLMLanguage(code: "ZH")!) + "\n\nGood morning.",
-                        maxTokens: 32, greedy: true))
+                        maxTokens: 32, greedy: true), execution)
                     guard reply.stop == .end, reply.text.contains("早") || reply.text.contains("上午") else {
                         throw TranslationEngineError.engineFailure(message: "LLMMT self-test failed")
                     }

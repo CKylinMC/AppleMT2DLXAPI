@@ -112,7 +112,7 @@ enum LLMFormat {
 
     private static let syntax = try! NSRegularExpression(pattern: [
         // fenced Markdown、参考链接定义、HTML 注释与无需翻译的容器
-        #"(?<block>(?m:^[ \t]{0,3}(?<fence>`{3,}|~{3,})[^\r\n]*(?:\r\n|\r|\n)[\s\S]*?(?:^[ \t]{0,3}\k<fence>[ \t]*(?=\r?$)|\z))|(?m:^[ \t]{0,3}\[[^\]\r\n]+\]:[^\r\n]+)|<!--[\s\S]*?(?:-->|\z)|(?i:<!doctype[^>]*>|<(?<opaque>pre|code|script|style|kbd)(?=[\s>])(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?</\k<opaque>\s*>))"#,
+        #"(?<block>(?m:^ {0,3}(?<backFence>`{3,}+)[^`\r\n]*(?:\r\n|\r|\n|\z)[\s\S]*?(?:^ {0,3}\k<backFence>`*[ \t]*(?=[\r\n]|\z)|\z))|(?m:^ {0,3}(?<tildeFence>~{3,}+)[^\r\n]*(?:\r\n|\r|\n|\z)[\s\S]*?(?:^ {0,3}\k<tildeFence>~*[ \t]*(?=[\r\n]|\z)|\z))|(?m:^[ \t]{0,3}\[[^\]\r\n]+\]:[^\r\n]+)|<!--[\s\S]*?(?:-->|\z)|(?i:<!doctype[^>]*>|<(?<opaque>pre|code|script|style|kbd)(?=[\s>])(?:[^"'<>]|"[^"]*"|'[^']*')*>[\s\S]*?</\k<opaque>\s*>))"#,
         #"(?<line>\r\n|[\n\r\u2028\u2029])"#,
         #"(?m:^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+|(?:[-+*]|[0-9]+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?|>))"#,
         #"(?<ticks>`+)(?!`)(?:(?!\k<ticks>)[^\r\n])*?\k<ticks>(?!`)"#,
@@ -122,7 +122,8 @@ enum LLMFormat {
         #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<!\S)(?:https?://|mailto:)[^\s<>]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
     ].joined(separator: "|"))
 
-    static func split(_ source: String) -> [Piece] {
+    static func split(_ source: String, checkCancellation: () throws -> Void = {}) throws -> [Piece] {
+        try checkCancellation()
         var pieces: [Piece] = []
         var atoms: [Atom] = []
 
@@ -159,8 +160,18 @@ enum LLMFormat {
         }
 
         var cursor = source.startIndex
-        for match in syntax.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
-            guard let range = Range(match.range, in: source) else { continue }
+        var cancellation: (any Error)?
+        syntax.enumerateMatches(
+            in: source, options: .reportProgress, range: NSRange(source.startIndex..., in: source)
+        ) { match, _, stop in
+            do {
+                try checkCancellation()
+            } catch {
+                cancellation = error
+                stop.pointee = true
+                return
+            }
+            guard let match, let range = Range(match.range, in: source) else { return }
             if cursor < range.lowerBound {
                 atoms.append(Atom(value: String(source[cursor..<range.lowerBound]), locked: false))
             }
@@ -176,10 +187,13 @@ enum LLMFormat {
             }
             cursor = range.upperBound
         }
+        if let cancellation { throw cancellation }
+        try checkCancellation()
         if cursor < source.endIndex {
             atoms.append(Atom(value: String(source[cursor...]), locked: false))
         }
         flushLine()
+        try checkCancellation()
         return pieces
     }
 

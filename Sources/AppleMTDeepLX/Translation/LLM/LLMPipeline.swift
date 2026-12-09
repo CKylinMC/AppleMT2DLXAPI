@@ -46,14 +46,17 @@ enum LLMPipeline {
         }
     }
 
-    static func plan(_ text: String, explicitSource: String?, target: LLMLanguage) throws -> Document {
-        let chunks = LLMFormat.split(text)
+    static func plan(
+        _ text: String, explicitSource: String?, target: LLMLanguage, checkCancellation: () throws -> Void = {}
+    ) throws -> Document {
+        let chunks = try LLMFormat.split(text, checkCancellation: checkCancellation)
         var pieces: [Document.Piece] = []
         var detected: [String: Int] = [:]
         var priorText: String?
         var paragraph = 0
 
         for piece in chunks {
+            try checkCancellation()
             switch piece {
             case .verbatim(let literal):
                 pieces.append(.verbatim(literal))
@@ -93,14 +96,17 @@ enum LLMPipeline {
         target: LLMLanguage,
         rules: LLMRules.Compiled,
         includeDiagnostics: Bool,
+        modelSource: LLMLanguage? = nil,
+        checkCancellation: () throws -> Void = { try Task.checkCancellation() },
         generate: Generate
     ) async throws -> LLMTranslation {
         var results: [TranslationResult] = []
         var diagnostics: [LLMParagraphDiagnostic] = []
         for document in documents {
+            try checkCancellation()
             var text = ""
             for piece in document.pieces {
-                try Task.checkCancellation()
+                try checkCancellation()
                 switch piece {
                 case .verbatim(let literal):
                     text += literal
@@ -108,23 +114,26 @@ enum LLMPipeline {
                     text += converted
                     if includeDiagnostics { diagnostics.append(diagnostic) }
                 case .translate(let segment, var diagnostic, let neighbor):
-                    var prompt = buildPrompt(
-                        segment, source: diagnostic.source.code, target: target, neighbor: neighbor, rules: rules)
+                    var prompt = try buildPrompt(
+                        segment, source: diagnostic.source.code, target: target, neighbor: neighbor, rules: rules,
+                        modelSource: modelSource, checkCancellation: checkCancellation)
                     var budget = LLMRules.optionalPromptBytes
                     var translation: String?
                     var attempt = 0
                     while attempt < 2 {
-                        try Task.checkCancellation()
+                        try checkCancellation()
                         let result = try await generate(.init(
                             prompt: prompt.text, maxTokens: 1024, greedy: attempt == 0))
+                        try checkCancellation()
                         switch result.stop {
                         case .inputTooLong:
                             guard prompt.hints.contains(where: \.included) else {
                                 throw TranslationEngineError.engineFailure(message: "LLMMT paragraph exceeds the model input limit")
                             }
                             budget = budget > 128 ? budget / 2 : 0
-                            prompt = buildPrompt(segment, source: diagnostic.source.code, target: target,
-                                                 neighbor: neighbor, rules: rules, optionalBudget: budget)
+                            prompt = try buildPrompt(
+                                segment, source: diagnostic.source.code, target: target, neighbor: neighbor, rules: rules,
+                                optionalBudget: budget, modelSource: modelSource, checkCancellation: checkCancellation)
                             continue
                         case .end:
                             translation = segment.restore(result.text)
@@ -157,11 +166,14 @@ enum LLMPipeline {
         let skippedMatching: Bool
     }
 
-    static func instruction(for target: LLMLanguage) -> String {
+    static func instruction(for target: LLMLanguage, source: LLMLanguage? = nil) -> String {
+        let simplifiedSource = source.map { "（源语言：\($0.name)）" } ?? ""
+        let traditionalSource = source.map { "（來源語言：\($0.name)）" } ?? ""
+        let englishSource = source.map { " from \($0.name)" } ?? ""
         switch ChineseScript(languageCode: target.code) {
-        case .simplified: "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释："
-        case .traditional: "將以下文本翻譯為繁體中文，注意只需要輸出翻譯後的結果，不要額外解釋："
-        case nil: "Translate the following text into \(target.name). Note that you should only output the translated result without any additional explanation:"
+        case .simplified: return "将以下文本\(simplifiedSource)翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释："
+        case .traditional: return "將以下文本\(traditionalSource)翻譯為繁體中文，注意只需要輸出翻譯後的結果，不要額外解釋："
+        case nil: return "Translate the following text\(englishSource) into \(target.name). Note that you should only output the translated result without any additional explanation:"
         }
     }
 
@@ -171,8 +183,10 @@ enum LLMPipeline {
         target: LLMLanguage,
         neighbor: String?,
         rules: LLMRules.Compiled,
-        optionalBudget: Int = LLMRules.optionalPromptBytes
-    ) -> Prompt {
+        optionalBudget: Int = LLMRules.optionalPromptBytes,
+        modelSource: LLMLanguage? = nil,
+        checkCancellation: () throws -> Void = {}
+    ) throws -> Prompt {
         struct Candidate {
             let id: String
             let label: String
@@ -205,28 +219,29 @@ enum LLMPipeline {
         if !skippedMatching {
             let whole = NSRange(search.startIndex..., in: search)
             for entry in rules.conditions where entry.rule.languages.includes(source: source, target: target.code) {
+                try checkCancellation()
                 let hits = entry.regex.matches(in: search, range: whole).map(\.range)
                 guard !hits.isEmpty else { continue }
                 conditions.append(Candidate(
                     id: entry.rule.id.uuidString, label: entry.rule.name, text: entry.rule.prompt, ranges: hits))
             }
 
-            var claimed = IndexSet()
-            for entry in rules.terms where entry.rule.languages.includes(source: source, target: target.code) {
-                let hits = entry.regex.matches(in: search, range: whole).map { $0.range }
-                var accepted: [NSRange] = []
-                for hit in hits {
-                    let offsets = hit.location..<(hit.location + hit.length)
-                    guard !claimed.intersects(integersIn: offsets) else { continue }
-                    claimed.insert(integersIn: offsets)
-                    accepted.append(hit)
+            let matchText = search as NSString
+            for entry in rules.terms where entry.rule.languages.includesGlossary(source: source, target: target.code) {
+                try checkCancellation()
+                let hits = entry.regex.matches(in: search, range: whole).map(\.range)
+                guard !hits.isEmpty else { continue }
+                var seen: Set<String> = []
+                let surfaces = hits.compactMap { range -> String? in
+                    let surface = matchText.substring(with: range)
+                    return seen.insert(surface).inserted ? surface : nil
                 }
-                guard let hit = accepted.first, let range = Range(hit, in: segment.original) else { continue }
-                let sourceTerm = String(segment.original[range])
+                let sourceTerms = surfaces.joined(separator: chinese ? "、" : ", ")
                 terms.append(Candidate(
                     id: entry.rule.id.uuidString, label: "术语 · \(entry.rule.expression)",
-                    text: chinese ? "\(sourceTerm) 翻译成 \(entry.rule.translation)"
-                        : "\(sourceTerm) translates to \(entry.rule.translation)", ranges: accepted))
+                    text: chinese ? "\(sourceTerms) 翻译成 \(entry.rule.translation)"
+                        : "\(sourceTerms) \(surfaces.count == 1 ? "translates" : "translate") to \(entry.rule.translation)",
+                    ranges: hits))
             }
         }
 
@@ -262,7 +277,7 @@ enum LLMPipeline {
         if !activeTerms.isEmpty {
             sections.append((chinese ? "参考下面的翻译：\n" : "Reference the following translations:\n") + activeTerms.joined(separator: "\n"))
         }
-        sections.append(instruction(for: target))
+        sections.append(instruction(for: target, source: modelSource))
         sections.append(segment.masked)
         return Prompt(text: sections.joined(separator: "\n\n"), hints: ordered.map {
             LLMParagraphDiagnostic.Hint(

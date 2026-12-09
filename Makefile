@@ -1,8 +1,11 @@
 APP = AppleMTDeepLX
 SCHEME = $(APP)
+TEST_SCHEME = AppleMTDeepLXTests
+TEST_ARCH ?= $(shell uname -m)
 DERIVED = .build-derived
 RESOLVED = $(APP).xcodeproj/project.xcworkspace/xcshareddata/swiftpm
-XCODE_BUILD = xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -derivedDataPath $(DERIVED) -onlyUsePackageVersionsFromResolvedFile
+XCODE_PROJECT = xcodebuild -project $(APP).xcodeproj -derivedDataPath $(DERIVED) -onlyUsePackageVersionsFromResolvedFile
+XCODE_BUILD = $(XCODE_PROJECT) -scheme $(SCHEME)
 
 .PHONY: all generate build test run release clean bump
 
@@ -18,9 +21,9 @@ generate:
 build: generate
 	$(XCODE_BUILD) -configuration Debug build
 
-## API 路由与语言策略回归（无须语言包）
+## API、语言策略和 LLMMT 回归（无须语言包或模型；可用 TEST_ARCH=x86_64）
 test: generate
-	$(XCODE_BUILD) -configuration Debug -destination 'platform=macOS' test
+	$(XCODE_PROJECT) -scheme $(TEST_SCHEME) -configuration Debug -destination 'platform=macOS,arch=$(TEST_ARCH)' test
 
 ## Release 构建
 release: generate

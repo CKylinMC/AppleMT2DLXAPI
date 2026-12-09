@@ -17,11 +17,37 @@ struct LLMRules: Codable, Equatable, Sendable {
         var source: String?
         var target: String?
 
+        private static let regions = Dictionary(grouping: LanguageCodes.validTargetCodes.filter { code in
+            Locale.Language(identifier: code).region != nil
+        }, by: LanguageCodes.baseCode)
+
+        static func regionalWildcard(for base: String) -> String? {
+            regions[base] == nil ? nil : base + "-*"
+        }
+
         func includes(source sourceCode: String?, target targetCode: String) -> Bool {
             func matches(_ filter: String?, _ actual: String?) -> Bool {
                 guard let filter else { return true }
                 guard let actual else { return false }
                 return LanguageCodes.ruleFamilyKey(of: filter) == LanguageCodes.ruleFamilyKey(of: actual)
+            }
+            return matches(source, sourceCode) && matches(target, targetCode)
+        }
+
+        func includesGlossary(source sourceCode: String?, target targetCode: String) -> Bool {
+            func normalize(_ code: String) -> String {
+                let key = code.trimmingCharacters(in: .whitespaces).uppercased()
+                return key == "ZH" ? "ZH-HANS" : key
+            }
+            func matches(_ filter: String?, _ actual: String?) -> Bool {
+                guard let filter else { return true }
+                guard let actual else { return false }
+                let key = normalize(filter)
+                let code = normalize(actual)
+                if key.hasSuffix("-*") {
+                    return Self.regions[String(key.dropLast(2))]?.contains(code) == true
+                }
+                return key == code
             }
             return matches(source, sourceCode) && matches(target, targetCode)
         }
