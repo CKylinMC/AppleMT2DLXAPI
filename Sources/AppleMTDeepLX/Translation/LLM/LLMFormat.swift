@@ -107,7 +107,7 @@ enum LLMFormat {
     private static let printfPlaceholder: String = {
         func conversion(star: String) -> String {
             let field = "(?:[0-9]+|" + star + ")"
-            return #"[-+#0 ]*"# + field + #"?(?:\."# + field + #")?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcsp]"#
+            return #"[-+#0 ]*"# + field + #"?(?:\."# + field + #"?)?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcCsSp]"#
         }
 
         let index = #"[1-9][0-9]*\$"#
@@ -132,7 +132,7 @@ enum LLMFormat {
         html,
         placeholders,
         #"<｜hy_[^｜\r\n]+｜>|⟦[0-9]+⟧|[⟦⟧]|\uFEFF"#,
-        #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<!\S)(?:https?://|mailto:)[^\s<>，。！？；：、]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
+        #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<![\p{L}\p{N}\p{M}_])(?:https?://|mailto:)[^\s<>，。！？；：、]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
     ].joined(separator: "|"))
 
     private struct MarkdownLine {
@@ -157,6 +157,25 @@ enum LLMFormat {
             whitespace.reduce(start) { column, character in
                 column + (character == "\t" ? 4 - column % 4 : 1)
             }
+        }
+
+        /// 仅为识别块去掉 `>` 前缀，输出仍直接取原始行范围。
+        func quoteContent(base: Int, limit: Int = .max) -> (depth: Int, indent: Int, contents: Substring) {
+            var depth = 0
+            var column = indent
+            var relativeIndent = indent - base
+            var tail = contents
+            while depth < limit, (0..<4).contains(relativeIndent), tail.first == ">" {
+                depth += 1
+                column += 1
+                tail = tail.dropFirst()
+                let gap = tail.prefix(while: Self.isIndent)
+                let afterGap = Self.column(after: gap, from: column)
+                relativeIndent = afterGap - column - (gap.isEmpty ? 0 : 1)
+                column = afterGap
+                tail = tail[gap.endIndex...]
+            }
+            return (depth, relativeIndent, tail)
         }
 
         func endsParagraph(_ inParagraph: Bool) -> Bool {
@@ -242,9 +261,13 @@ enum LLMFormat {
             return nil
         }
 
-        mutating func endedOpaqueBlock(tail: MarkdownLine) {
-            inParagraph = !tail.contents.isEmpty
+        mutating func endedBlock(hasTrailingText: Bool = false) {
+            inParagraph = hasTrailingText
             closeLists(to: listDepth(at: lineIndent))
+        }
+
+        func listColumn(at indent: Int) -> Int {
+            listColumns.last { $0 <= indent } ?? 0
         }
 
         private func listDepth(at column: Int) -> Int {
@@ -296,21 +319,46 @@ enum LLMFormat {
         var cursor = source.startIndex
         var markdown = MarkdownBlocks()
 
-        // 缩进代码按原文整块输出，块里的 HTML 和分隔符也属于代码。
-        func consumeIndentedCode() throws -> Bool {
+        // 代码按原文整块输出，块里的 HTML 和分隔符也属于代码。
+        func consumeCodeBlock() throws -> Bool {
             guard cursor < source.endIndex else { return false }
             try checkCancellation()
             let first = MarkdownLine(source, at: cursor)
-            guard let codeColumn = markdown.indentedCodeColumn(first) else { return false }
             var end = first.next
-            var next = end
-            while next < source.endIndex {
-                try checkCancellation()
-                let line = MarkdownLine(source, at: next)
-                next = line.next
-                if line.contents.isEmpty { continue }
-                guard line.indent >= codeColumn else { break }
-                end = next
+            if let codeColumn = markdown.indentedCodeColumn(first) {
+                var next = end
+                while next < source.endIndex {
+                    try checkCancellation()
+                    let line = MarkdownLine(source, at: next)
+                    next = line.next
+                    if line.contents.isEmpty { continue }
+                    guard line.indent >= codeColumn else { break }
+                    end = next
+                }
+            } else {
+                guard first.contents.first == ">" else { return false }
+                let base = markdown.listColumn(at: first.indent)
+                let opening = first.quoteContent(base: base)
+                guard opening.depth > 0, opening.indent < 4,
+                      let marker = opening.contents.first, marker == "`" || marker == "~"
+                else { return false }
+                let fence = opening.contents.prefix { $0 == marker }
+                guard fence.count >= 3, marker != "`" || !opening.contents[fence.endIndex...].contains("`")
+                else { return false }
+
+                while end < source.endIndex {
+                    try checkCancellation()
+                    let line = MarkdownLine(source, at: end)
+                    let quoted = line.quoteContent(base: base, limit: opening.depth)
+                    guard quoted.depth == opening.depth else { break }
+                    end = line.next
+                    let closing = quoted.contents.prefix { $0 == marker }
+                    if quoted.indent < 4, closing.count >= fence.count,
+                       quoted.contents[closing.endIndex...].allSatisfy(MarkdownLine.isIndent) {
+                        break
+                    }
+                }
+                markdown.endedBlock()
             }
             pieces.append(.verbatim(String(source[cursor..<end])))
             cursor = end
@@ -318,7 +366,7 @@ enum LLMFormat {
         }
 
         while cursor < source.endIndex {
-            if try consumeIndentedCode() { continue }
+            if try consumeCodeBlock() { continue }
             var skippedCode = false
             var cancellation: (any Error)?
             syntax.enumerateMatches(
@@ -334,7 +382,8 @@ enum LLMFormat {
                     let lineBreak = match.range(withName: "line").location != NSNotFound
                     let block = match.range(withName: "block").location != NSNotFound
                     if block, atoms.allSatisfy({ $0.value.allSatisfy(MarkdownLine.isIndent) }) {
-                        markdown.endedOpaqueBlock(tail: MarkdownLine(source, at: range.upperBound))
+                        let tail = MarkdownLine(source, at: range.upperBound)
+                        markdown.endedBlock(hasTrailingText: !tail.contents.isEmpty)
                     }
                     if lineBreak || block || value.unicodeScalars.contains(where: CharacterSet.newlines.contains) {
                         flushLine()
@@ -343,7 +392,7 @@ enum LLMFormat {
                         atoms.append(Atom(value: value, locked: true))
                     }
                     cursor = range.upperBound
-                    if lineBreak, try consumeIndentedCode() {
+                    if lineBreak, try consumeCodeBlock() {
                         skippedCode = true
                         stop.pointee = true
                     }

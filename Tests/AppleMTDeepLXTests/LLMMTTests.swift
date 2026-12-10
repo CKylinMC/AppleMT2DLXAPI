@@ -83,6 +83,26 @@ struct LLMMTTests {
         #expect(result.results.map(\.text) == ["Values: %*d, %.*f and %*.*f."])
     }
 
+    @Test func zeroPrecisionAndNSStringFormatsAreRestoredAfterRetry() async throws {
+        let source = "Print %.f, %S and %C here."
+        let format = try #require(try segment(source))
+        #expect(format.protected == ["%.f", "%S", "%C"])
+        #expect(format.restore("Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧, extra %C.") == nil)
+        let percent = try #require(try segment("Progress: 100% Complete."))
+        #expect(percent.protected.isEmpty)
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "DE", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\nPrint ⟦0⟧, ⟦1⟧ and ⟦2⟧ here."))
+            let response = request.greedy ? "Incomplete: ⟦0⟧ and ⟦2⟧." : "Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧."
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Values: %.f, %S and %C."])
+    }
+
     @Test func bareURLStopsAtChinesePunctuationWithoutChangingEncodedOrMarkdownLinks() async throws {
         let inputs = [
             "https://example.com，随后重试。",
@@ -111,6 +131,15 @@ struct LLMMTTests {
             "https://example.com/a%EF%BC%8Cb: retry later.",
             "[Retry](https://example.com/a，b)",
         ])
+    }
+
+    @Test func bareURLAfterPunctuationIsVerbatimDuringScriptConversion() async throws {
+        let link = "https://example.com/檔案?name=繁體"
+        let source = "請見：\(link)，稍後重試。"
+        let format = try #require(try segment(source))
+        #expect(format.protected == [link])
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual("请见：\(link)，稍后重试。".utf8))
     }
 
     @Test func topLevelIndentedCodeIsVerbatimButParagraphAndListIndentsTranslate() async throws {
@@ -173,6 +202,15 @@ struct LLMMTTests {
             + "~~~~\nContents\n~~~\nStill code\n````\nAlso code\n~~~~~\n译 After tildes\n```\nUnclosed"
         #expect(result.results.first?.text == expected)
         #expect(result.diagnostics.map(\.original) == ["Before", "After backticks", "After tildes"])
+    }
+
+    @Test func quotedFencesPreserveCodeAndStopAtTheEndOfTheirQuote() async throws {
+        let nested = "> > ```swift\r\n>> ~~~~\r\n> > let filename = \"檔案\"\r\n>> ````\t\r\n"
+        let unclosed = "> ~~~~\n> ~~~\n> let label = \"檔案\"\n"
+        let source = "> 開始前。\r\n" + nested + "> 關閉後。\r\n\r\n" + unclosed + "離開引用後。"
+        let expected = "> 开始前。\r\n" + nested + "> 关闭后。\r\n\r\n" + unclosed + "离开引用后。"
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
     }
 
     @Test func formattingStopsMidDocumentOnCancellation() {
@@ -746,6 +784,19 @@ struct LLMMTTests {
 
     private func segment(_ text: String) throws -> LLMFormat.Segment? {
         try LLMFormat.split(text).compactMap { if case .text(let segment) = $0 { segment } else { nil } }.first
+    }
+
+    private func simplify(_ source: String) async throws -> String {
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        #expect(!document.needsModel)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { _ in
+            Issue.record("A confirmed Chinese script conversion should stay local.")
+            return LLMWorkerReply(stop: .failure)
+        }
+        return try #require(result.results.first?.text)
     }
 
     private func eventually(_ predicate: @MainActor () async -> Bool) async throws {

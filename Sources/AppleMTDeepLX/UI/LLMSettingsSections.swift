@@ -121,9 +121,7 @@ struct LLMTestView: View {
     @State private var source = ""
     @State private var target = ""
     @State private var text = ""
-    @State private var result: DeepLXHandler.TestOutput?
-    @State private var error: String?
-    @State private var task: Task<Void, Never>?
+    @State private var testRun = TranslationTestRun()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -144,8 +142,8 @@ struct LLMTestView: View {
                         .frame(height: 90)
                         .accessibilityLabel("待译文本")
                 }
-                if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-                if let result {
+                if let error = testRun.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                if let result = testRun.result {
                     Section("结果 · \(result.engine.rawValue) → \(result.target)") {
                         Text(result.translation.results.first?.text ?? "")
                             .textSelection(.enabled)
@@ -164,9 +162,9 @@ struct LLMTestView: View {
             HStack {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if let task {
+                if testRun.isRunning {
                     ProgressView().controlSize(.small)
-                    Button("取消测试") { task.cancel() }
+                    Button("取消测试", action: testRun.cancel)
                 } else {
                     Button("翻译", action: run).keyboardShortcut(.defaultAction)
                         .disabled(text.isEmpty)
@@ -175,7 +173,7 @@ struct LLMTestView: View {
             .padding(18)
         }
         .frame(width: 600, height: 530)
-        .onDisappear { task?.cancel() }
+        .onDisappear(perform: testRun.cancel)
     }
 
     private func languagePicker(_ label: String, automatic: String, value: Binding<String>) -> some View {
@@ -191,16 +189,8 @@ struct LLMTestView: View {
         let input = text
         let source = source.isEmpty ? nil : source
         let target = target.isEmpty ? nil : target
-        error = nil
-        result = nil
-        task = Task {
-            defer { task = nil }
-            do {
-                let value = try await handler.testTranslation(text: input, source: source, target: target)
-                if !Task.isCancelled { result = value }
-            } catch {
-                if !Task.isCancelled { self.error = error.localizedDescription }
-            }
+        testRun.start { [handler] in
+            try await handler.testTranslation(text: input, source: source, target: target)
         }
     }
 }

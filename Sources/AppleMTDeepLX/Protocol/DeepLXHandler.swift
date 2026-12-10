@@ -16,6 +16,7 @@ final class DeepLXHandler: Sendable {
     private let store: SettingsStore
     private let translate: Translate
     private let llm: LLMController?
+    private let applePreview: AppleMTPreview
 
     convenience init(scheduler: TranslationScheduler, store: SettingsStore, llm: LLMController) {
         self.init(store: store, llm: llm) { texts, source, target in
@@ -23,10 +24,14 @@ final class DeepLXHandler: Sendable {
         }
     }
 
-    init(store: SettingsStore, llm: LLMController? = nil, translate: @escaping Translate) {
+    init(
+        store: SettingsStore, llm: LLMController? = nil,
+        applePreview: AppleMTPreview = .init(), translate: @escaping Translate
+    ) {
         self.store = store
         self.llm = llm
         self.translate = translate
+        self.applePreview = applePreview
     }
 
     // MARK: - 端点入口
@@ -125,13 +130,15 @@ final class DeepLXHandler: Sendable {
         let translation: LLMTranslation
     }
 
-    /// 本机设置页复用真实的语言决策与调度；诊断信息不经过 HTTP。
+    /// 本机设置页沿用实际引擎与语言决策；AppleMT 试译使用独占会话。
     func testTranslation(text: String, source: String?, target: String?) async throws -> TestOutput {
+        try Task.checkCancellation()
         guard !text.isEmpty else { throw InvalidRequest(message: "请输入待译文本。") }
         let snapshot = await snapshot()
         defer { release(snapshot) }
         let (translation, echo) = try await runTranslation(
             texts: [text], sourceLang: source, targetLang: target, snapshot: snapshot, includeDiagnostics: true)
+        try Task.checkCancellation()
         return TestOutput(engine: snapshot.llm == nil ? .apple : .llm, target: echo, translation: translation)
     }
 
@@ -167,11 +174,13 @@ final class DeepLXHandler: Sendable {
                 texts: texts, sourceLang: sourceLang, targetLang: targetLang, context: context,
                 includeDiagnostics: includeDiagnostics, monitor: monitor)
         }
-        return try await runAppleMT(texts: texts, sourceLang: sourceLang, targetLang: targetLang, settings: snapshot.settings)
+        return try await runAppleMT(
+            texts: texts, sourceLang: sourceLang, targetLang: targetLang, settings: snapshot.settings,
+            isPreview: includeDiagnostics)
     }
 
     private func runAppleMT(
-        texts: [String], sourceLang: String?, targetLang: String?, settings: AppSettings
+        texts: [String], sourceLang: String?, targetLang: String?, settings: AppSettings, isPreview: Bool
     ) async throws -> (LLMTranslation, String) {
         let policy = LanguagePolicy(settings: settings)
 
@@ -207,7 +216,12 @@ final class DeepLXHandler: Sendable {
             }
         } else if !languageTexts.isEmpty,
                   !source.canUseSameLanguageTarget(targetLocale, policy: policy) {
-            let translated = try await translate(languageTexts, source.locale, targetLocale)
+            let translated = if isPreview {
+                try await applePreview.translate(
+                    texts: languageTexts, source: source.locale, target: targetLocale, timeoutSeconds: settings.timeoutSeconds)
+            } else {
+                try await translate(languageTexts, source.locale, targetLocale)
+            }
             for (index, result) in zip(textIndices, translated) {
                 results[index] = result
             }
