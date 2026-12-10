@@ -40,9 +40,9 @@ final class LoopbackHTTPServer: Sendable {
     }
 }
 
-/// POSIX 测试客户端可只关闭写方向，用真正的 TCP EOF 区分 HTTP Connection: close。
+/// POSIX 测试客户端分别模拟只关闭写方向和发送 TCP reset。
 final class LoopbackHTTPClient: Sendable {
-    private let fd: Int32
+    private let socket: OSAllocatedUnfairLock<Int32?>
 
     init(port: UInt16) throws {
         let socket = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -69,14 +69,21 @@ final class LoopbackHTTPClient: Sendable {
             Darwin.close(socket)
             throw error
         }
-        fd = socket
+        self.socket = OSAllocatedUnfairLock(initialState: socket)
     }
 
-    deinit { Darwin.close(fd) }
+    deinit {
+        if let fd = socket.withLock({ $0 }) { Darwin.close(fd) }
+    }
 
     func post(_ body: String, path: String = "/translate", close: Bool = false) throws {
         let request = "POST \(path) HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
             + "Content-Length: \(body.utf8.count)\r\nConnection: \(close ? "close" : "keep-alive")\r\n\r\n" + body
+        try send(request)
+    }
+
+    func send(_ request: String) throws {
+        let fd = try descriptor()
         let bytes = Array(request.utf8)
         try bytes.withUnsafeBytes { bytes in
             var offset = 0
@@ -89,7 +96,25 @@ final class LoopbackHTTPClient: Sendable {
     }
 
     func endWrites() throws {
+        let fd = try descriptor()
         guard shutdown(fd, SHUT_WR) == 0 else { throw Self.socketError() }
+    }
+
+    func reset() throws {
+        try socket.withLock { descriptor in
+            guard let fd = descriptor else { throw POSIXError(.EBADF) }
+            var option = linger(l_onoff: 1, l_linger: 0)
+            guard setsockopt(fd, SOL_SOCKET, SO_LINGER, &option, socklen_t(MemoryLayout<linger>.size)) == 0 else {
+                throw Self.socketError()
+            }
+            descriptor = nil
+            guard Darwin.close(fd) == 0 else { throw Self.socketError() }
+        }
+    }
+
+    private func descriptor() throws -> Int32 {
+        guard let fd = socket.withLock({ $0 }) else { throw POSIXError(.EBADF) }
+        return fd
     }
 
     func response() async throws -> HTTPResponse? {
@@ -101,6 +126,7 @@ final class LoopbackHTTPClient: Sendable {
     }
 
     private func readResponse() throws -> HTTPResponse? {
+        let fd = try descriptor()
         let delimiter = Array("\r\n\r\n".utf8)
         var head: [UInt8] = []
         while !head.suffix(4).elementsEqual(delimiter) {

@@ -65,6 +65,7 @@ final class LLMController {
     @ObservationIgnored private var compiled = LLMRules.Compiled(terms: [], global: "", conditions: [])
     @ObservationIgnored private var rulesLoaded = false
     @ObservationIgnored private var queue: LLMQueue?
+    @ObservationIgnored private var queuePassedSelfTest = false
     @ObservationIgnored private var preparation: Task<Void, Never>?
     @ObservationIgnored private var preparingID: UUID?
     @ObservationIgnored private var leases = 0
@@ -124,7 +125,12 @@ final class LLMController {
             unloadIfInactive()
         } else {
             loadRules()
-            startPreparation()
+            if queuePassedSelfTest, leases > 0 {
+                actual = .llm
+                phase = .ready
+            } else {
+                startPreparation()
+            }
         }
     }
 
@@ -149,6 +155,7 @@ final class LLMController {
     func deleteModel() {
         guard selected == .llm, phase != .removing else { return }
         stopPreparing()
+        queuePassedSelfTest = false
         actual = .apple
         phase = .removing
         defaults.set(true, forKey: Self.pauseKey)
@@ -201,6 +208,7 @@ final class LLMController {
     private func startPreparation() {
         let prior = preparation
         let id = UUID()
+        queuePassedSelfTest = false
         preparingID = id
         phase = .checking
         preparation = Task { [weak self, prepare, makeQueue] in
@@ -211,9 +219,17 @@ final class LLMController {
                     Task { @MainActor in self?.receive(progress, id: id) }
                 }
                 guard preparingID == id, !Task.isCancelled else { return }
+                let session: LLMQueue
+                if let queue {
+                    // 超时响应可能已释放租约，但上一作业仍在等待辅助进程退出。
+                    await queue.drainAndUnload()
+                    guard preparingID == id, !Task.isCancelled else { return }
+                    session = queue
+                } else {
+                    session = makeQueue(directory)
+                    queue = session
+                }
                 phase = .testing
-                let session = queue ?? makeQueue(directory)
-                queue = session
                 _ = try await session.submit(timing: .total(.seconds(25)), counted: false) { execution in
                     let reply = try await session.generate(LLMWorkerRequest(
                         prompt: LLMPipeline.instruction(for: LLMLanguage(code: "ZH")!) + "\n\nGood morning.",
@@ -226,6 +242,7 @@ final class LLMController {
                 guard preparingID == id, !Task.isCancelled else { return }
                 if leases == 0 { await session.drainAndUnload() }
                 guard preparingID == id, !Task.isCancelled else { return }
+                queuePassedSelfTest = true
                 actual = .llm
                 phase = .ready
             } catch {

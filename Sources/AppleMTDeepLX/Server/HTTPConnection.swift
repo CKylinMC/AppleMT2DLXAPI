@@ -12,6 +12,7 @@ final class HTTPConnection: @unchecked Sendable {
     private static let maxReceiveChunk = 65_536
 
     private enum Phase { case reading, handling, writing }
+    private enum ReadState { case open, eof, failed }
 
     private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "HTTPConn")
     private let connection: NWConnection
@@ -24,7 +25,7 @@ final class HTTPConnection: @unchecked Sendable {
     private var headerComplete = false
     private var phase = Phase.reading
     private var receiving = false
-    private var readEnded = false
+    private var readState = ReadState.open
     private var monitoringDisconnect = false
     private var closed = false
 
@@ -79,7 +80,7 @@ final class HTTPConnection: @unchecked Sendable {
     }
 
     private func receive() {
-        guard !closed, !receiving, !readEnded else { return }
+        guard !closed, !receiving, readState == .open else { return }
         let limit: Int
         switch phase {
         case .reading: limit = Self.maxReceiveChunk
@@ -93,9 +94,14 @@ final class HTTPConnection: @unchecked Sendable {
             [weak self] data, _, isComplete, error in
             guard let self, !self.closed else { return }
             self.receiving = false
-            self.readEnded = isComplete || error != nil
+            if error != nil {
+                self.readState = .failed
+            } else if isComplete {
+                self.readState = .eof
+            }
 
-            if self.monitoringDisconnect, self.readEnded {
+            // FIN 只结束读取。仍需回送已完整接收的请求，包含这次回调随 EOF 到达的字节。
+            if self.monitoringDisconnect, self.readState == .failed {
                 self.teardown()
                 return
             }
@@ -120,7 +126,7 @@ final class HTTPConnection: @unchecked Sendable {
                 }
             }
 
-            if self.readEnded {
+            if self.readState != .open {
                 self.teardown()
                 return
             }
@@ -138,7 +144,7 @@ final class HTTPConnection: @unchecked Sendable {
         case .failure(let response):
             write(response: response, keepAlive: false)
         case .needMore:
-            if readEnded { teardown() } else { receive() }
+            if readState == .open { receive() } else { teardown() }
         }
     }
 
@@ -161,7 +167,7 @@ final class HTTPConnection: @unchecked Sendable {
     private func startDisconnectMonitoring() async throws {
         try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, any Error>) in
             queue.async {
-                guard !self.closed, !self.readEnded else {
+                guard !self.closed, self.readState != .failed else {
                     self.teardown()
                     ready.resume(throwing: TranslationEngineError.timeout)
                     return

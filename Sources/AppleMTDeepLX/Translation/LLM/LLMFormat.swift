@@ -104,7 +104,12 @@ enum LLMFormat {
 
     private static let markers = try! NSRegularExpression(pattern: "⟦[0-9]+⟧")
     private static let html = #"</?[A-Za-z][A-Za-z0-9:_-]*(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>"#
-    private static let placeholders = #"\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|\{[0-9]+(?::[^{}\r\n]+)?\}|%(?:%|(?:[1-9][0-9]*\$)?[-+#0 ]*[0-9]*(?:\.[0-9]+)?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcsp])"#
+    private static let printfConversion = #"[-+#0 ]*[0-9]*(?:\.[0-9]+)?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcsp]"#
+    private static let printfPlaceholder =
+        #"%(?:%|(?:[1-9][0-9]*\$|(?! ))"# + printfConversion
+        + #"| +"# + printfConversion + #"(?![\p{L}\p{N}\p{M}_]|['’]\p{L}))"#
+    private static let placeholders = #"\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|\{[0-9]+(?::[^{}\r\n]+)?\}|"#
+        + printfPlaceholder
     private static let placeholderRegex = try! NSRegularExpression(pattern: placeholders)
     private static let namedPlaceholder = try! NSRegularExpression(pattern: #"^(?:\{\{|\$\{|\{[0-9]|%[1-9][0-9]*\$)"#)
     private static let outputStructure = try! NSRegularExpression(
@@ -121,6 +126,117 @@ enum LLMFormat {
         #"<｜hy_[^｜\r\n]+｜>|⟦[0-9]+⟧|[⟦⟧]|\uFEFF"#,
         #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<!\S)(?:https?://|mailto:)[^\s<>]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
     ].joined(separator: "|"))
+
+    private struct MarkdownLine {
+        /// 去掉行首缩进；行尾按与 syntax 相同的边界定位。
+        let contents: Substring
+        let indent: Int
+        let next: String.Index
+
+        init(_ source: String, at start: String.Index) {
+            let line = source[start...].prefix {
+                $0 != "\n" && $0 != "\r" && $0 != "\r\n" && $0 != "\u{2028}" && $0 != "\u{2029}"
+            }
+            next = line.endIndex == source.endIndex ? line.endIndex : source.index(after: line.endIndex)
+            let leading = line.prefix(while: Self.isIndent)
+            contents = line[leading.endIndex...]
+            indent = Self.column(after: leading, from: 0)
+        }
+
+        static func isIndent(_ character: Character) -> Bool { character == " " || character == "\t" }
+
+        private static func column(after whitespace: Substring, from start: Int) -> Int {
+            whitespace.reduce(start) { column, character in
+                column + (character == "\t" ? 4 - column % 4 : 1)
+            }
+        }
+
+        func endsParagraph(_ inParagraph: Bool) -> Bool {
+            guard let first = contents.first else { return false }
+            if first == "#" {
+                let hashes = contents.prefix { $0 == "#" }
+                return hashes.count <= 6 && (contents[hashes.endIndex...].first.map(Self.isIndent) ?? true)
+            }
+            if first == "-" || first == "*" || first == "_" {
+                var count = 0
+                for character in contents {
+                    if character == first { count += 1 } else if !Self.isIndent(character) { return false }
+                }
+                if count >= 3 { return true }
+            }
+            // Setext 标题的下划线必须紧接正文。
+            return inParagraph && (first == "=" || first == "-")
+                && contents.drop(while: { $0 == first }).allSatisfy(Self.isIndent)
+        }
+
+        func listItem(inParagraph: Bool) -> (column: Int, hasText: Bool)? {
+            guard let first = contents.first else { return nil }
+            let markerEnd: String.Index
+            var mayInterrupt = true
+            if first == "-" || first == "+" || first == "*" {
+                markerEnd = contents.index(after: contents.startIndex)
+            } else {
+                let digits = contents.prefix(10).prefix { ("0"..."9").contains($0) }
+                guard (1...9).contains(digits.count),
+                      let mark = contents[digits.endIndex...].first, mark == "." || mark == ")"
+                else { return nil }
+                markerEnd = contents.index(after: digits.endIndex)
+                mayInterrupt = Int(digits) == 1
+            }
+
+            let tail = contents[markerEnd...]
+            let gap = tail.prefix(while: Self.isIndent)
+            guard !gap.isEmpty || tail.isEmpty else { return nil }
+            let hasText = gap.endIndex < tail.endIndex
+            if inParagraph, !(mayInterrupt && hasText) { return nil }
+            let afterMarker = indent + contents[..<markerEnd].count
+            let afterGap = Self.column(after: gap, from: afterMarker)
+            let padding = afterGap - afterMarker
+            return ((1...4).contains(padding) ? afterGap : afterMarker + 1, hasText)
+        }
+    }
+
+    private struct MarkdownBlocks {
+        var inParagraph = false
+        var listIndent: Int?
+        var lineIndent = 0
+
+        mutating func startsIndentedCode(_ line: MarkdownLine) -> Bool {
+            lineIndent = line.indent
+            if line.contents.isEmpty {
+                inParagraph = false
+                return false
+            }
+            if let listIndent, line.indent >= listIndent {
+                inParagraph = true
+                return false
+            }
+            if !inParagraph, line.indent >= 4 {
+                listIndent = nil
+                return true
+            }
+            if line.indent < 4 {
+                if line.endsParagraph(inParagraph) {
+                    inParagraph = false
+                    listIndent = nil
+                    return false
+                }
+                if let item = line.listItem(inParagraph: inParagraph && listIndent == nil) {
+                    listIndent = item.column
+                    inParagraph = item.hasText
+                    return false
+                }
+            }
+            if !inParagraph { listIndent = nil }
+            inParagraph = true
+            return false
+        }
+
+        mutating func endedOpaqueBlock(tail: MarkdownLine) {
+            inParagraph = !tail.contents.isEmpty
+            if let listIndent, lineIndent < listIndent { self.listIndent = nil }
+        }
+    }
 
     static func split(_ source: String, checkCancellation: () throws -> Void = {}) throws -> [Piece] {
         try checkCancellation()
@@ -160,34 +276,67 @@ enum LLMFormat {
         }
 
         var cursor = source.startIndex
-        var cancellation: (any Error)?
-        syntax.enumerateMatches(
-            in: source, options: .reportProgress, range: NSRange(source.startIndex..., in: source)
-        ) { match, _, stop in
-            do {
+        var markdown = MarkdownBlocks()
+
+        // 缩进代码按原文整块输出，块里的 HTML 和分隔符也属于代码。
+        func consumeIndentedCode() throws -> Bool {
+            guard cursor < source.endIndex else { return false }
+            try checkCancellation()
+            let first = MarkdownLine(source, at: cursor)
+            guard markdown.startsIndentedCode(first) else { return false }
+            var end = first.next
+            var next = end
+            while next < source.endIndex {
                 try checkCancellation()
-            } catch {
-                cancellation = error
-                stop.pointee = true
-                return
+                let line = MarkdownLine(source, at: next)
+                next = line.next
+                if line.contents.isEmpty { continue }
+                guard line.indent >= 4 else { break }
+                end = next
             }
-            guard let match, let range = Range(match.range, in: source) else { return }
-            if cursor < range.lowerBound {
-                atoms.append(Atom(value: String(source[cursor..<range.lowerBound]), locked: false))
-            }
-            let value = String(source[range])
-            if match.range(withName: "line").location != NSNotFound
-                || match.range(withName: "block").location != NSNotFound
-                || value.unicodeScalars.contains(where: CharacterSet.newlines.contains)
-            {
-                flushLine()
-                pieces.append(.verbatim(value))
-            } else {
-                atoms.append(Atom(value: value, locked: true))
-            }
-            cursor = range.upperBound
+            pieces.append(.verbatim(String(source[cursor..<end])))
+            cursor = end
+            return true
         }
-        if let cancellation { throw cancellation }
+
+        while cursor < source.endIndex {
+            if try consumeIndentedCode() { continue }
+            var skippedCode = false
+            var cancellation: (any Error)?
+            syntax.enumerateMatches(
+                in: source, options: .reportProgress, range: NSRange(cursor..., in: source)
+            ) { match, _, stop in
+                do {
+                    try checkCancellation()
+                    guard let match, let range = Range(match.range, in: source) else { return }
+                    if cursor < range.lowerBound {
+                        atoms.append(Atom(value: String(source[cursor..<range.lowerBound]), locked: false))
+                    }
+                    let value = String(source[range])
+                    let lineBreak = match.range(withName: "line").location != NSNotFound
+                    let block = match.range(withName: "block").location != NSNotFound
+                    if block, atoms.allSatisfy({ $0.value.allSatisfy(MarkdownLine.isIndent) }) {
+                        markdown.endedOpaqueBlock(tail: MarkdownLine(source, at: range.upperBound))
+                    }
+                    if lineBreak || block || value.unicodeScalars.contains(where: CharacterSet.newlines.contains) {
+                        flushLine()
+                        pieces.append(.verbatim(value))
+                    } else {
+                        atoms.append(Atom(value: value, locked: true))
+                    }
+                    cursor = range.upperBound
+                    if lineBreak, try consumeIndentedCode() {
+                        skippedCode = true
+                        stop.pointee = true
+                    }
+                } catch {
+                    cancellation = error
+                    stop.pointee = true
+                }
+            }
+            if let cancellation { throw cancellation }
+            if !skippedCode { break }
+        }
         try checkCancellation()
         if cursor < source.endIndex {
             atoms.append(Atom(value: String(source[cursor...]), locked: false))
