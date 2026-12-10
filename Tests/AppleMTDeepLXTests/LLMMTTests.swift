@@ -60,6 +60,59 @@ struct LLMMTTests {
         #expect(format.restore("Here: ⟦0⟧, ⟦1⟧, ⟦2⟧, ⟦3⟧, ⟦4⟧, %s.") == nil)
     }
 
+    @Test func dynamicPrintfFormatsRoundTripAndIncompleteModelOutputRetries() async throws {
+        let source = "Width %*d, precision %.*f, both %*.*f in the result."
+        let format = try #require(try segment(source))
+        #expect(format.protected == ["%*d", "%.*f", "%*.*f"])
+        #expect(format.restore("Reordered ⟦1⟧, ⟦0⟧ and ⟦2⟧.") == nil)
+        #expect(format.restore("Extra ⟦0⟧, ⟦1⟧, ⟦2⟧ and %*d.") == nil)
+
+        let numbered = try #require(try segment("Numbers %3$*1$.*2$f and %4$d in the result."))
+        #expect(numbered.protected == ["%3$*1$.*2$f", "%4$d"])
+        #expect(numbered.restore("Reordered: ⟦1⟧ and ⟦0⟧.") == "Reordered: %4$d and %3$*1$.*2$f.")
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "FR", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\nWidth ⟦0⟧, precision ⟦1⟧, both ⟦2⟧ in the result."))
+            let response = request.greedy ? "Incomplete: ⟦0⟧ and ⟦1⟧." : "Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧."
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Values: %*d, %.*f and %*.*f."])
+    }
+
+    @Test func bareURLStopsAtChinesePunctuationWithoutChangingEncodedOrMarkdownLinks() async throws {
+        let inputs = [
+            "https://example.com，随后重试。",
+            "https://example.com/a%EF%BC%8Cb：稍后再试。",
+            "[重试](https://example.com/a，b)",
+        ]
+        let target = try #require(LLMLanguage(code: "EN"))
+        let documents = try inputs.map { try LLMPipeline.plan($0, explicitSource: "ZH", target: target) }
+        let result = try await LLMPipeline.translate(
+            documents, target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            let body = request.prompt.components(separatedBy: "\n\n").last ?? ""
+            let response: String
+            switch body {
+            case "，随后重试。": response = ", then retry."
+            case "：稍后再试。": response = ": retry later."
+            case "重试": response = "Retry"
+            default:
+                Issue.record("Unexpected model input: \(body)")
+                response = body
+            }
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == [
+            "https://example.com, then retry.",
+            "https://example.com/a%EF%BC%8Cb: retry later.",
+            "[Retry](https://example.com/a，b)",
+        ])
+    }
+
     @Test func topLevelIndentedCodeIsVerbatimButParagraphAndListIndentsTranslate() async throws {
         let initialCode = " \tlet title = \"e\u{301}\" \r\n    <!-- literal inside code\r\n \t\r\n\tlet count = 1\r\n"
         let source = initialCode + "After code\r\n    Hanging indent\r\n\r\n"
@@ -82,6 +135,28 @@ struct LLMMTTests {
         #expect(result.diagnostics.map(\.original) == [
             "After code", "Hanging indent", "List item", "List continuation", "Heading", "After heading code", "After fence",
         ])
+    }
+
+    @Test func listCodeUsesTheContainingItemIndentAndSurvivesScriptConversion() async throws {
+        let outerCode = "      let name = \"檔案\"  \r\n \t\r\n\t  let color = \"顏色\"\r\n"
+        let innerCode = "        let path = \"檔案\"\r\n"
+        let source = "- 範例：\r\n      懸掛縮排。\r\n\r\n" + outerCode
+            + "  這是列表正文。\r\n  - 內層範例\r\n\r\n      內層續行。\r\n\r\n"
+            + innerCode + "    內層結尾。\r\n\r\n  清單結尾。\r\n\r\n這是下一段。"
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        #expect(!document.needsModel)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { _ in
+            Issue.record("A confirmed Chinese script conversion should stay local.")
+            return LLMWorkerReply(stop: .failure)
+        }
+        let expected = "- 范例：\r\n      悬挂缩排。\r\n\r\n" + outerCode
+            + "  这是列表正文。\r\n  - 内层范例\r\n\r\n      内层续行。\r\n\r\n"
+            + innerCode + "    内层结尾。\r\n\r\n  清单结尾。\r\n\r\n这是下一段。"
+        let actual = try #require(result.results.first?.text)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
     }
 
     @Test func fencesCloseWithEnoughOfTheSameMarkerAndKeepFollowingProse() async throws {

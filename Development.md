@@ -6,8 +6,8 @@
 
 | 依赖 | 版本 | 说明 |
 | --- | --- | --- |
-| macOS | 26.0+ | Translation 无头会话 API 的硬性要求 |
-| Xcode | 26+ | 需包含 MacOSX 26.0+ SDK |
+| macOS（运行发布包） | 26.0+ | Translation 无头会话 API 的硬性要求 |
+| Xcode（完整源码构建） | Swift 6.3+ | 锁定的 MLX 依赖要求。推荐 CI 使用的 [Xcode 26.6](https://developer.apple.com/documentation/xcode-release-notes/xcode-26_6-release-notes)（构建主机需 macOS 26.2+） |
 | Metal Toolchain | 与 Xcode 对应 | 编译 LLMMT 所带的 MLX Metal 着色器 |
 | xcodegen | CI 固定 2.46.0 | 生成 `.xcodeproj`；本地建议使用同版本 |
 

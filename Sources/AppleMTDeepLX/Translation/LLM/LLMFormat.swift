@@ -104,10 +104,18 @@ enum LLMFormat {
 
     private static let markers = try! NSRegularExpression(pattern: "⟦[0-9]+⟧")
     private static let html = #"</?[A-Za-z][A-Za-z0-9:_-]*(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>"#
-    private static let printfConversion = #"[-+#0 ]*[0-9]*(?:\.[0-9]+)?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcsp]"#
-    private static let printfPlaceholder =
-        #"%(?:%|(?:[1-9][0-9]*\$|(?! ))"# + printfConversion
-        + #"| +"# + printfConversion + #"(?![\p{L}\p{N}\p{M}_]|['’]\p{L}))"#
+    private static let printfPlaceholder: String = {
+        func conversion(star: String) -> String {
+            let field = "(?:[0-9]+|" + star + ")"
+            return #"[-+#0 ]*"# + field + #"?(?:\."# + field + #")?(?:hh|ll|[hlLzjt])?[@diuoxXfFeEgGaAcsp]"#
+        }
+
+        let index = #"[1-9][0-9]*\$"#
+        let sequential = conversion(star: #"\*"#)
+        let numbered = index + conversion(star: #"\*"# + index)
+        return "%(?:%|" + numbered + "|(?! )" + sequential
+            + "| +" + sequential + #"(?![\p{L}\p{N}\p{M}_]|['’]\p{L}))"#
+    }()
     private static let placeholders = #"\{\{[^{}\r\n]+\}\}|\$\{[^{}\r\n]+\}|\{[0-9]+(?::[^{}\r\n]+)?\}|"#
         + printfPlaceholder
     private static let placeholderRegex = try! NSRegularExpression(pattern: placeholders)
@@ -124,7 +132,7 @@ enum LLMFormat {
         html,
         placeholders,
         #"<｜hy_[^｜\r\n]+｜>|⟦[0-9]+⟧|[⟦⟧]|\uFEFF"#,
-        #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<!\S)(?:https?://|mailto:)[^\s<>]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
+        #"\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)|\]\[[^\]\r\n]*\]|!?\[(?=[^\]\r\n]+\][(\[])|(?<!\S)(?:https?://|mailto:)[^\s<>，。！？；：、]+|&(?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#x[0-9a-fA-F]+);|\\[!-/:-@\[-`{-~]|\*+|(?<!\w)_+|_+(?!\w)|~~+|(?<=\|) *:?-{3,}:? *(?=\|)|\|"#,
     ].joined(separator: "|"))
 
     private struct MarkdownLine {
@@ -198,43 +206,53 @@ enum LLMFormat {
 
     private struct MarkdownBlocks {
         var inParagraph = false
-        var listIndent: Int?
+        var listColumns: [Int] = []
         var lineIndent = 0
 
-        mutating func startsIndentedCode(_ line: MarkdownLine) -> Bool {
+        mutating func indentedCodeColumn(_ line: MarkdownLine) -> Int? {
             lineIndent = line.indent
             if line.contents.isEmpty {
                 inParagraph = false
-                return false
+                return nil
             }
-            if let listIndent, line.indent >= listIndent {
-                inParagraph = true
-                return false
-            }
-            if !inParagraph, line.indent >= 4 {
-                listIndent = nil
-                return true
-            }
-            if line.indent < 4 {
+
+            let depth = listDepth(at: line.indent)
+            let codeColumn = (depth > 0 ? listColumns[depth - 1] : 0) + 4
+            if line.indent >= codeColumn {
+                if !inParagraph {
+                    closeLists(to: depth)
+                    return codeColumn
+                }
+            } else {
                 if line.endsParagraph(inParagraph) {
+                    closeLists(to: depth)
                     inParagraph = false
-                    listIndent = nil
-                    return false
+                    return nil
                 }
-                if let item = line.listItem(inParagraph: inParagraph && listIndent == nil) {
-                    listIndent = item.column
+                if let item = line.listItem(inParagraph: inParagraph && depth == listColumns.count) {
+                    closeLists(to: depth)
+                    listColumns.append(item.column)
                     inParagraph = item.hasText
-                    return false
+                    return nil
                 }
             }
-            if !inParagraph { listIndent = nil }
+            // 未被块打断的段落可跨过缩进不足的续行。
+            if !inParagraph { closeLists(to: depth) }
             inParagraph = true
-            return false
+            return nil
         }
 
         mutating func endedOpaqueBlock(tail: MarkdownLine) {
             inParagraph = !tail.contents.isEmpty
-            if let listIndent, lineIndent < listIndent { self.listIndent = nil }
+            closeLists(to: listDepth(at: lineIndent))
+        }
+
+        private func listDepth(at column: Int) -> Int {
+            listColumns.lastIndex { $0 <= column }.map { $0 + 1 } ?? 0
+        }
+
+        private mutating func closeLists(to depth: Int) {
+            listColumns.removeLast(listColumns.count - depth)
         }
     }
 
@@ -283,7 +301,7 @@ enum LLMFormat {
             guard cursor < source.endIndex else { return false }
             try checkCancellation()
             let first = MarkdownLine(source, at: cursor)
-            guard markdown.startsIndentedCode(first) else { return false }
+            guard let codeColumn = markdown.indentedCodeColumn(first) else { return false }
             var end = first.next
             var next = end
             while next < source.endIndex {
@@ -291,7 +309,7 @@ enum LLMFormat {
                 let line = MarkdownLine(source, at: next)
                 next = line.next
                 if line.contents.isEmpty { continue }
-                guard line.indent >= 4 else { break }
+                guard line.indent >= codeColumn else { break }
                 end = next
             }
             pieces.append(.verbatim(String(source[cursor..<end])))
