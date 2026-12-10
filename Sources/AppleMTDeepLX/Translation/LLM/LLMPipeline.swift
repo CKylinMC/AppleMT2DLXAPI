@@ -68,8 +68,8 @@ enum LLMPipeline {
                 if let code = source.code, let inputScript = ChineseScript(languageCode: code),
                    let outputScript = ChineseScript(languageCode: target.code) {
                     let converted = try segment.converted(to: outputScript)
-                    if inputScript != outputScript || (explicitSource == "ZH" && converted != segment.original) {
-                        pieces.append(.converted(converted, LLMParagraphDiagnostic(
+                    if inputScript != outputScript || (explicitSource == "ZH" && converted.changedProse) {
+                        pieces.append(.converted(converted.text, LLMParagraphDiagnostic(
                             id: paragraph, original: segment.original, source: source, route: .chineseScript)))
                         priorText = segment.matchText
                         paragraph += 1

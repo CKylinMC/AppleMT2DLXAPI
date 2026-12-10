@@ -142,6 +142,69 @@ struct LLMMTTests {
         #expect(actual.utf8.elementsEqual("请见：\(link)，稍后重试。".utf8))
     }
 
+    @Test func bareURLAfterHanDoesNotExtendTheLatinWordBoundary() async throws {
+        let link = "https://example.test/檔案?name=繁體"
+        let source = "請見\(link)，隨後重試。"
+        let simple = try await simplify(source)
+        #expect(simple.utf8.elementsEqual("请见\(link)，随后重试。".utf8))
+        let latin = try #require(try segment("prefix\(link)"))
+        #expect(latin.protected.isEmpty)
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\n請見⟦0⟧，隨後重試。"))
+            #expect(!request.prompt.contains(link))
+            return LLMWorkerReply(text: "See ⟦0⟧, then retry.", stop: .end)
+        }
+        let translated = try #require(result.results.first?.text)
+        #expect(translated.utf8.elementsEqual("See \(link), then retry.".utf8))
+    }
+
+    @Test func implicitReferencesKeepOriginalKeysAndDefinitions() async throws {
+        let before = "> [檔案\tkey]: </資料/檔案> \"顯示文字\"\r\n"
+        let after = "\r\n\r\n[檔案]: /guide\r\n[档案]: /other\r\n[檔案\\]]: /檔案(a(b))\r\n[檔案 <code>檔案</code>]: /guide"
+        let source = before + "\r\n[檔案][]、[檔案]、![檔案  KEY][]、![檔案\\]]、[檔案][檔案]、[檔案](/檔案)"
+            + "\r\n查看 [檔案 <code>檔案</code>][]。" + after
+        let expected = before + "\r\n[档案][檔案]、[档案][檔案]、![档案  KEY][檔案  KEY]、![档案\\]][檔案\\]]、[档案][檔案]、[档案](/檔案)"
+            + "\r\n查看 [档案 <code>檔案</code>][檔案 <code>檔案</code>]。" + after
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func referenceLookupIgnoresOpaqueBlocksAndInvalidDefinitions() async throws {
+        let code = "- ~~~markdown\r\n  [偽造]: /檔案\r\n  ~~~~\r\n"
+        let html = "\r\n<!--\r\n[註解]: /檔案\r\n-->\r\n"
+        let definitions = "\r\n\r\n[檔案]: /guide\r\n[無效]: /guide extra words\r\n\r\n正文。\r\n[續行]: /guide"
+        let source = code + html + "\r\n[偽造][]、[註解]、[無效][]、[續行]、\\[檔案][]、`[檔案][]`。" + definitions
+        let expected = code + html + "\r\n[伪造][]、[注解]、[无效][]、[续行]、\\[档案][]、`[檔案][]`。" + definitions
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func referenceKeyIsRestoredOutsideModelAndDoesNotSelectScriptConversion() async throws {
+        let definition = "\n\n[檔案]: /guide/繁體"
+        let source = "請讀 [檔案][] 然後重試。" + definition
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\n請讀 ⟦0⟧檔案⟦1⟧ 然後重試。"))
+            #expect(!request.prompt.contains("/guide"))
+            return LLMWorkerReply(text: "Read ⟦0⟧the guide⟦1⟧ and retry.", stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Read [the guide][檔案] and retry." + definition])
+        #expect(result.diagnostics.map(\.original) == ["請讀 [檔案][] 然後重試。"])
+
+        let chinese = try #require(LLMLanguage(code: "ZH"))
+        let sameScript = try LLMPipeline.plan("请读 [文件][] 然后重试。\n\n[文件]: /guide",
+                                             explicitSource: "ZH", target: chinese)
+        #expect(sameScript.needsModel)
+    }
+
     @Test func topLevelIndentedCodeIsVerbatimButParagraphAndListIndentsTranslate() async throws {
         let initialCode = " \tlet title = \"e\u{301}\" \r\n    <!-- literal inside code\r\n \t\r\n\tlet count = 1\r\n"
         let source = initialCode + "After code\r\n    Hanging indent\r\n\r\n"
@@ -211,6 +274,38 @@ struct LLMMTTests {
         let expected = "> 开始前。\r\n" + nested + "> 关闭后。\r\n\r\n" + unclosed + "离开引用后。"
         let actual = try await simplify(source)
         #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func listFencesUseRelativeColumnsAndEndAtTheOriginalContainer() async throws {
+        let afterEmptyItem = "-\r\n\r\n  ~~~swift\r\nlet outsideItem = \"檔案\"\r\n  ~~~\r\n"
+        let bullet = "- ~~~swift\r\n  let title = \"檔案\"\r\n  ~~~~\t\r\n"
+        let ordered = "\t~~~swift\r\n\tlet name = \"檔案\"\r\n\t~~~\r\n"
+        let nested = "\t- > ````swift\r\n\t  > ```\r\n\t  > ~~~~~\r\n"
+            + "\t  > let title = \"檔案\"\r\n\t  > `````\r\n"
+        let unclosed = "\t- > ~~~~\r\n\t  > let title = \"檔案\"\r\n"
+        let source = afterEmptyItem + "空項後。\r\n\r\n" + bullet + "  同項正文。\r\n\r\n1.  順序範例。\r\n\r\n" + ordered + nested
+            + "\t  > 引用正文。\r\n" + unclosed + "\t- 下一項。\r\n\r\n列表後。"
+        let expected = afterEmptyItem + "空项后。\r\n\r\n" + bullet + "  同项正文。\r\n\r\n1.  顺序范例。\r\n\r\n" + ordered + nested
+            + "\t  > 引用正文。\r\n" + unclosed + "\t- 下一项。\r\n\r\n列表后。"
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func unclosedListFenceLeavesSiblingAndOutsideProseForTheModel() async throws {
+        let fence = "> - ~~~swift\r\n>   let title = \"檔案\"\r\n"
+        let source = fence + "> - Next item.\r\n\r\nAfter the quote."
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(!request.prompt.contains("let title"))
+            let body = request.prompt.components(separatedBy: "\n\n").last ?? ""
+            return LLMWorkerReply(text: "译 \(body)", stop: .end)
+        }
+        let actual = try #require(result.results.first?.text)
+        #expect(actual.utf8.elementsEqual((fence + "> - 译 Next item.\r\n\r\n译 After the quote.").utf8))
+        #expect(result.diagnostics.map(\.original) == ["Next item.", "After the quote."])
     }
 
     @Test func formattingStopsMidDocumentOnCancellation() {
