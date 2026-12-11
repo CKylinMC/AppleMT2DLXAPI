@@ -1,0 +1,995 @@
+import Foundation
+import Testing
+
+@MainActor
+struct LLMMTTests {
+    @Test func systemTargetUsesPreferredLanguageAndChineseScript() {
+        #expect(LLMLanguage.systemTarget(["en-GB", "zh-Hans"])?.code == "EN-GB")
+        #expect(LLMLanguage.systemTarget(["zh-TW"])?.name == "Traditional Chinese")
+        #expect(LLMLanguage.systemTarget(["zh-Hans-HK"])?.name == "Simplified Chinese")
+        #expect(LLMLanguage.systemTarget(["th-TH"])?.code == "TH")
+        #expect(LLMLanguage.systemTarget(["xx", "ja-JP"])?.code == "JA")
+        #expect(LLMLanguage.systemTarget(["xx"]) == nil)
+    }
+
+    @Test func formatsAreRebuiltFromOriginalAndValidationChecksMarkers() async throws {
+        let source = "  # Intro\r\n<a title=\"a > b\">Render %s for {{name}} now</a>\r\n%%\r\n"
+            + "- [x] Read [this page](https://example.test/a_(b)) or ``a`b``\r\n"
+            + "```swift\r\nprint(\"Do not translate this\")\r\n```\r\n\t🙂 42"
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { command in
+            let body = command.prompt.components(separatedBy: "\n\n").last ?? ""
+            return LLMWorkerReply(text: "译 \(body)", stop: .end)
+        }
+        let expected = "  # 译 Intro\r\n<a title=\"a > b\">译 Render %s for {{name}} now</a>\r\n%%\r\n"
+            + "- [x] 译 Read [this page](https://example.test/a_(b)) or ``a`b``\r\n"
+            + "```swift\r\nprint(\"Do not translate this\")\r\n```\r\n\t🙂 42"
+        #expect(result.results.map(\.text) == [expected])
+        #expect(result.diagnostics.count == 3)
+        let segment = try #require(try segment("Show %s and {{name}} here"))
+        #expect(segment.restore("显示 ⟦0⟧ 和 ⟦1⟧。") == "显示 %s 和 {{name}}。")
+        #expect(segment.restore("显示 ⟦1⟧ 和 ⟦0⟧。") == "显示 {{name}} 和 %s。")
+        let positional = try #require(try self.segment("Show %s and %d here"))
+        #expect(positional.restore("显示 ⟦1⟧ 和 ⟦0⟧。") == nil)
+        #expect(segment.restore("显示 ⟦0⟧。") == nil)
+        #expect(segment.restore("显示 ⟦0⟧ 和 ⟦1⟧。\n说明") == nil)
+        #expect(segment.restore("<div>⟦0⟧、⟦1⟧</div>") == nil)
+    }
+
+    @Test func literalPercentPassesFirstAttemptAndFormatPlaceholdersStayProtected() async throws {
+        let source = "Save 20% during checkout and get 25% off."
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "FR", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(request.greedy)
+            #expect(request.prompt.hasSuffix("\n\n" + source))
+            return LLMWorkerReply(text: "100% complete", stop: .end)
+        }
+        #expect(result.results.first?.text == "100% complete")
+        let percentFrench = try #require(try segment("Il reste 20% d’augmentation."))
+        #expect(percentFrench.protected.isEmpty)
+
+        let format = try #require(try segment("Print % d, %s, %1$ d, and %% with %06d now."))
+        #expect(format.protected == ["% d", "%s", "%1$ d", "%%", "%06d"])
+        #expect(format.restore("Here: ⟦0⟧, ⟦1⟧, ⟦2⟧, ⟦3⟧, ⟦4⟧.") == "Here: % d, %s, %1$ d, %%, %06d.")
+        #expect(format.restore("Here: ⟦0⟧, ⟦1⟧, ⟦2⟧, ⟦3⟧, ⟦4⟧, %s.") == nil)
+    }
+
+    @Test func dynamicPrintfFormatsRoundTripAndIncompleteModelOutputRetries() async throws {
+        let source = "Width %*d, precision %.*f, both %*.*f in the result."
+        let format = try #require(try segment(source))
+        #expect(format.protected == ["%*d", "%.*f", "%*.*f"])
+        #expect(format.restore("Reordered ⟦1⟧, ⟦0⟧ and ⟦2⟧.") == nil)
+        #expect(format.restore("Extra ⟦0⟧, ⟦1⟧, ⟦2⟧ and %*d.") == nil)
+
+        let numbered = try #require(try segment("Numbers %3$*1$.*2$f and %4$d in the result."))
+        #expect(numbered.protected == ["%3$*1$.*2$f", "%4$d"])
+        #expect(numbered.restore("Reordered: ⟦1⟧ and ⟦0⟧.") == "Reordered: %4$d and %3$*1$.*2$f.")
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "FR", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\nWidth ⟦0⟧, precision ⟦1⟧, both ⟦2⟧ in the result."))
+            let response = request.greedy ? "Incomplete: ⟦0⟧ and ⟦1⟧." : "Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧."
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Values: %*d, %.*f and %*.*f."])
+    }
+
+    @Test func zeroPrecisionAndNSStringFormatsAreRestoredAfterRetry() async throws {
+        let source = "Print %.f, %S and %C here."
+        let format = try #require(try segment(source))
+        #expect(format.protected == ["%.f", "%S", "%C"])
+        #expect(format.restore("Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧, extra %C.") == nil)
+        let percent = try #require(try segment("Progress: 100% Complete."))
+        #expect(percent.protected.isEmpty)
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "DE", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\nPrint ⟦0⟧, ⟦1⟧ and ⟦2⟧ here."))
+            let response = request.greedy ? "Incomplete: ⟦0⟧ and ⟦2⟧." : "Values: ⟦0⟧, ⟦1⟧ and ⟦2⟧."
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Values: %.f, %S and %C."])
+    }
+
+    @Test func bareURLStopsAtChinesePunctuationWithoutChangingEncodedOrMarkdownLinks() async throws {
+        let inputs = [
+            "https://example.com，随后重试。",
+            "https://example.com/a%EF%BC%8Cb：稍后再试。",
+            "[重试](https://example.com/a，b)",
+        ]
+        let target = try #require(LLMLanguage(code: "EN"))
+        let documents = try inputs.map { try LLMPipeline.plan($0, explicitSource: "ZH", target: target) }
+        let result = try await LLMPipeline.translate(
+            documents, target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            let body = request.prompt.components(separatedBy: "\n\n").last ?? ""
+            let response: String
+            switch body {
+            case "，随后重试。": response = ", then retry."
+            case "：稍后再试。": response = ": retry later."
+            case "重试": response = "Retry"
+            default:
+                Issue.record("Unexpected model input: \(body)")
+                response = body
+            }
+            return LLMWorkerReply(text: response, stop: .end)
+        }
+        #expect(result.results.map(\.text) == [
+            "https://example.com, then retry.",
+            "https://example.com/a%EF%BC%8Cb: retry later.",
+            "[Retry](https://example.com/a，b)",
+        ])
+    }
+
+    @Test func bareURLAfterPunctuationIsVerbatimDuringScriptConversion() async throws {
+        let link = "https://example.com/檔案?name=繁體"
+        let source = "請見：\(link)，稍後重試。"
+        let format = try #require(try segment(source))
+        #expect(format.protected == [link])
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual("请见：\(link)，稍后重试。".utf8))
+    }
+
+    @Test func bareURLAfterHanDoesNotExtendTheLatinWordBoundary() async throws {
+        let link = "https://example.test/檔案?name=繁體"
+        let source = "請見\(link)，隨後重試。"
+        let simple = try await simplify(source)
+        #expect(simple.utf8.elementsEqual("请见\(link)，随后重试。".utf8))
+        let latin = try #require(try segment("prefix\(link)"))
+        #expect(latin.protected.isEmpty)
+
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\n請見⟦0⟧，隨後重試。"))
+            #expect(!request.prompt.contains(link))
+            return LLMWorkerReply(text: "See ⟦0⟧, then retry.", stop: .end)
+        }
+        let translated = try #require(result.results.first?.text)
+        #expect(translated.utf8.elementsEqual("See \(link), then retry.".utf8))
+    }
+
+    @Test func implicitReferencesKeepOriginalKeysAndDefinitions() async throws {
+        let before = "> [檔案\tkey]: </資料/檔案> \"顯示文字\"\r\n"
+        let after = "\r\n\r\n[檔案]: /guide\r\n[档案]: /other\r\n[檔案\\]]: /檔案(a(b))\r\n[檔案 <code>檔案</code>]: /guide"
+        let source = before + "\r\n[檔案][]、[檔案]、![檔案  KEY][]、![檔案\\]]、[檔案][檔案]、[檔案](/檔案)"
+            + "\r\n查看 [檔案 <code>檔案</code>][]。" + after
+        let expected = before + "\r\n[档案][檔案]、[档案][檔案]、![档案  KEY][檔案  KEY]、![档案\\]][檔案\\]]、[档案][檔案]、[档案](/檔案)"
+            + "\r\n查看 [档案 <code>檔案</code>][檔案 <code>檔案</code>]。" + after
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func referenceLookupIgnoresOpaqueBlocksAndInvalidDefinitions() async throws {
+        let code = "- ~~~markdown\r\n  [偽造]: /檔案\r\n  ~~~~\r\n"
+        let html = "\r\n<!--\r\n[註解]: /檔案\r\n-->\r\n"
+        let definitions = "\r\n\r\n[檔案]: /guide\r\n[無效]: /guide extra words\r\n\r\n正文。\r\n[續行]: /guide"
+        let source = code + html + "\r\n[偽造][]、[註解]、[無效][]、[續行]、\\[檔案][]、`[檔案][]`。" + definitions
+        let expected = code + html + "\r\n[伪造][]、[注解]、[无效][]、[续行]、\\[档案][]、`[檔案][]`。" + definitions
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func referenceKeyIsRestoredOutsideModelAndDoesNotSelectScriptConversion() async throws {
+        let definition = "\n\n[檔案]: /guide/繁體"
+        let source = "請讀 [檔案][] 然後重試。" + definition
+        let target = try #require(LLMLanguage(code: "EN"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(request.prompt.hasSuffix("\n\n請讀 ⟦0⟧檔案⟦1⟧ 然後重試。"))
+            #expect(!request.prompt.contains("/guide"))
+            return LLMWorkerReply(text: "Read ⟦0⟧the guide⟦1⟧ and retry.", stop: .end)
+        }
+        #expect(result.results.map(\.text) == ["Read [the guide][檔案] and retry." + definition])
+        #expect(result.diagnostics.map(\.original) == ["請讀 [檔案][] 然後重試。"])
+
+        let chinese = try #require(LLMLanguage(code: "ZH"))
+        let sameScript = try LLMPipeline.plan("请读 [文件][] 然后重试。\n\n[文件]: /guide",
+                                             explicitSource: "ZH", target: chinese)
+        #expect(sameScript.needsModel)
+    }
+
+    @Test func topLevelIndentedCodeIsVerbatimButParagraphAndListIndentsTranslate() async throws {
+        let initialCode = " \tlet title = \"e\u{301}\" \r\n    <!-- literal inside code\r\n \t\r\n\tlet count = 1\r\n"
+        let source = initialCode + "After code\r\n    Hanging indent\r\n\r\n"
+            + "1.  List item\n\n    List continuation\n\n"
+            + "# Heading\n    let second = 2\nAfter heading code\n"
+            + "~~~\n    Fenced code\n~~~~\n\tlet third = 3\nAfter fence"
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            LLMWorkerReply(text: "译 " + (request.prompt.components(separatedBy: "\n\n").last ?? ""), stop: .end)
+        }
+        let expected = initialCode + "译 After code\r\n    译 Hanging indent\r\n\r\n"
+            + "1.  译 List item\n\n    译 List continuation\n\n"
+            + "# 译 Heading\n    let second = 2\n译 After heading code\n"
+            + "~~~\n    Fenced code\n~~~~\n\tlet third = 3\n译 After fence"
+        let actual = try #require(result.results.first?.text)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+        #expect(result.diagnostics.map(\.original) == [
+            "After code", "Hanging indent", "List item", "List continuation", "Heading", "After heading code", "After fence",
+        ])
+    }
+
+    @Test func listCodeUsesTheContainingItemIndentAndSurvivesScriptConversion() async throws {
+        let outerCode = "      let name = \"檔案\"  \r\n \t\r\n\t  let color = \"顏色\"\r\n"
+        let innerCode = "        let path = \"檔案\"\r\n"
+        let source = "- 範例：\r\n      懸掛縮排。\r\n\r\n" + outerCode
+            + "  這是列表正文。\r\n  - 內層範例\r\n\r\n      內層續行。\r\n\r\n"
+            + innerCode + "    內層結尾。\r\n\r\n  清單結尾。\r\n\r\n這是下一段。"
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        #expect(!document.needsModel)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { _ in
+            Issue.record("A confirmed Chinese script conversion should stay local.")
+            return LLMWorkerReply(stop: .failure)
+        }
+        let expected = "- 范例：\r\n      悬挂缩排。\r\n\r\n" + outerCode
+            + "  这是列表正文。\r\n  - 内层范例\r\n\r\n      内层续行。\r\n\r\n"
+            + innerCode + "    内层结尾。\r\n\r\n  清单结尾。\r\n\r\n这是下一段。"
+        let actual = try #require(result.results.first?.text)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func fencesCloseWithEnoughOfTheSameMarkerAndKeepFollowingProse() async throws {
+        let source = "Before\r\n  ```swift\r\nlet value = 42\r\n  ````\t\r\nAfter backticks\n"
+            + "~~~~\nContents\n~~~\nStill code\n````\nAlso code\n~~~~~\nAfter tildes\n```\nUnclosed"
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { command in
+            LLMWorkerReply(text: "译 " + (command.prompt.components(separatedBy: "\n\n").last ?? ""), stop: .end)
+        }
+        let expected = "译 Before\r\n  ```swift\r\nlet value = 42\r\n  ````\t\r\n译 After backticks\n"
+            + "~~~~\nContents\n~~~\nStill code\n````\nAlso code\n~~~~~\n译 After tildes\n```\nUnclosed"
+        #expect(result.results.first?.text == expected)
+        #expect(result.diagnostics.map(\.original) == ["Before", "After backticks", "After tildes"])
+    }
+
+    @Test func quotedFencesPreserveCodeAndStopAtTheEndOfTheirQuote() async throws {
+        let nested = "> > ```swift\r\n>> ~~~~\r\n> > let filename = \"檔案\"\r\n>> ````\t\r\n"
+        let unclosed = "> ~~~~\n> ~~~\n> let label = \"檔案\"\n"
+        let source = "> 開始前。\r\n" + nested + "> 關閉後。\r\n\r\n" + unclosed + "離開引用後。"
+        let expected = "> 开始前。\r\n" + nested + "> 关闭后。\r\n\r\n" + unclosed + "离开引用后。"
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func listFencesUseRelativeColumnsAndEndAtTheOriginalContainer() async throws {
+        let afterEmptyItem = "-\r\n\r\n  ~~~swift\r\nlet outsideItem = \"檔案\"\r\n  ~~~\r\n"
+        let bullet = "- ~~~swift\r\n  let title = \"檔案\"\r\n  ~~~~\t\r\n"
+        let ordered = "\t~~~swift\r\n\tlet name = \"檔案\"\r\n\t~~~\r\n"
+        let nested = "\t- > ````swift\r\n\t  > ```\r\n\t  > ~~~~~\r\n"
+            + "\t  > let title = \"檔案\"\r\n\t  > `````\r\n"
+        let unclosed = "\t- > ~~~~\r\n\t  > let title = \"檔案\"\r\n"
+        let source = afterEmptyItem + "空項後。\r\n\r\n" + bullet + "  同項正文。\r\n\r\n1.  順序範例。\r\n\r\n" + ordered + nested
+            + "\t  > 引用正文。\r\n" + unclosed + "\t- 下一項。\r\n\r\n列表後。"
+        let expected = afterEmptyItem + "空项后。\r\n\r\n" + bullet + "  同项正文。\r\n\r\n1.  顺序范例。\r\n\r\n" + ordered + nested
+            + "\t  > 引用正文。\r\n" + unclosed + "\t- 下一项。\r\n\r\n列表后。"
+        let actual = try await simplify(source)
+        #expect(actual.utf8.elementsEqual(expected.utf8))
+    }
+
+    @Test func unclosedListFenceLeavesSiblingAndOutsideProseForTheModel() async throws {
+        let fence = "> - ~~~swift\r\n>   let title = \"檔案\"\r\n"
+        let source = fence + "> - Next item.\r\n\r\nAfter the quote."
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: true
+        ) { request in
+            #expect(!request.prompt.contains("let title"))
+            let body = request.prompt.components(separatedBy: "\n\n").last ?? ""
+            return LLMWorkerReply(text: "译 \(body)", stop: .end)
+        }
+        let actual = try #require(result.results.first?.text)
+        #expect(actual.utf8.elementsEqual((fence + "> - 译 Next item.\r\n\r\n译 After the quote.").utf8))
+        #expect(result.diagnostics.map(\.original) == ["Next item.", "After the quote."])
+    }
+
+    @Test func formattingStopsMidDocumentOnCancellation() {
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            try LLMFormat.split(String(repeating: "Translate this line.\n", count: 100)) {
+                checks += 1
+                if checks == 8 { throw CancellationError() }
+            }
+        }
+        #expect(checks == 8)
+    }
+
+    @Test func rulesMatchOnlyThisParagraphAndReportActualInjection() async throws {
+        var rules = LLMRules()
+        rules.globalEnabled = true
+        rules.globalPrompt = "Use Unity menu names."
+        rules.glossary = [
+            .init(expression: "BlendShape", translation: "$1 混合形状"),
+            .init(expression: "Shape", translation: "冲突项"),
+            .init(expression: #"(?i)phys\s*bone"#, translation: "物理骨骼", isRegex: true),
+            .init(expression: "car|truck", translation: "车辆", isRegex: true),
+            .init(expression: "truck", translation: "卡车"),
+            .init(expression: "設定", translation: "配置", languages: .init(source: "JA", target: "ZH-HANS")),
+            .init(expression: "only in context", translation: "上下文不得匹配"),
+        ]
+        rules.conditions = [.init(name: "组件", pattern: #"(?i)parent\s+constraint"#, prompt: "Unity component.")]
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let body = try #require(try segment("設定 BlendShape plus BlendShape and Phys Bone, Parent Constraint, car truck car."))
+        let prompt = try LLMPipeline.buildPrompt(
+            body, source: "JA", target: target, neighbor: "only in context", rules: try rules.compiled())
+        #expect(prompt.text.contains("简体中文"))
+        #expect(prompt.text.contains("BlendShape 翻译成 $1 混合形状"))
+        #expect(prompt.text.components(separatedBy: "BlendShape 翻译成").count == 2)
+        #expect(prompt.hints.first(where: { $0.label == "术语 · BlendShape" })?.ranges.count == 2)
+        #expect(prompt.text.contains("Phys Bone 翻译成 物理骨骼"))
+        #expect(prompt.text.contains("設定 翻译成 配置"))
+        #expect(prompt.text.contains("Unity component."))
+        #expect(prompt.text.contains("Shape 翻译成 冲突项"))
+        #expect(prompt.text.components(separatedBy: "car、truck 翻译成 车辆").count == 2)
+        #expect(prompt.text.contains("truck 翻译成 卡车"))
+        let regexHint = try #require(prompt.hints.first { $0.label == "术语 · car|truck" })
+        let literalHint = try #require(prompt.hints.first { $0.label == "术语 · truck" })
+        #expect(regexHint.included && regexHint.ranges.count == 3)
+        #expect(literalHint.included && literalHint.ranges == [regexHint.ranges[1]])
+        #expect(!prompt.text.contains("上下文不得匹配"))
+        let other = try LLMPipeline.buildPrompt(body, source: nil, target: target, neighbor: nil, rules: try rules.compiled())
+        #expect(!other.text.contains("設定 翻译成 配置"))
+
+        rules.globalPrompt = String(repeating: "g", count: 1000)
+        rules.conditions[0].prompt = String(repeating: "c", count: 1000)
+        let budgeted = try LLMPipeline.buildPrompt(body, source: "JA", target: target, neighbor: nil, rules: try rules.compiled())
+        #expect(budgeted.hints.first(where: { $0.id == "global" })?.included == false)
+        #expect(budgeted.text.hasSuffix(body.masked))
+        let omittedTerms = try LLMPipeline.buildPrompt(
+            body, source: "JA", target: target, neighbor: nil, rules: try rules.compiled(), optionalBudget: 0)
+        #expect(omittedTerms.hints.first { $0.id == regexHint.id }?.content == regexHint.content)
+        #expect(omittedTerms.hints.first { $0.id == regexHint.id }?.included == false)
+        #expect(!omittedTerms.text.contains("车辆"))
+    }
+
+    @Test(arguments: [
+        ("PT", ["PT"]), ("PT-PT", ["PT-*", "PT-PT"]), ("PT-BR", ["PT-*", "PT-BR"]),
+    ])
+    func glossaryScopesAreExactOnBothSidesWhileConditionsKeepMatchingFamilies(
+        code: String, expected: [String]
+    ) throws {
+        let segment = try #require(try segment("car"))
+        let portuguese = try #require(LLMLanguage(code: code))
+        let english = try #require(LLMLanguage(code: "EN"))
+        #expect(LLMSource.infer("car", explicit: code).code == code)
+        #expect(LLMRules.LanguageRange.regionalWildcard(for: "PT") == "PT-*")
+        #expect(LLMRules.LanguageRange.regionalWildcard(for: "ZH") == nil)
+        #expect(!LanguageCodes.isValidTargetCode("PT-*"))
+        for isSource in [true, false] {
+            var rules = LLMRules()
+            rules.glossary = ["PT", "PT-*", "PT-PT", "PT-BR"].map { code in
+                .init(expression: "car", translation: "rendering \(code)",
+                      languages: isSource ? .init(source: code) : .init(target: code))
+            }
+            rules.conditions = [
+                .init(name: "旧范围", pattern: "car", prompt: "Family match.",
+                      languages: isSource ? .init(source: "PT-BR") : .init(target: "PT-BR")),
+            ]
+            let prompt = try LLMPipeline.buildPrompt(
+                segment, source: isSource ? code : "EN", target: isSource ? english : portuguese,
+                neighbor: nil, rules: rules.compiled())
+            let expectedIDs = rules.glossary.filter { term in
+                expected.contains(term.languages.source ?? term.languages.target ?? "")
+            }.map { $0.id.uuidString }
+            #expect(prompt.hints.filter { $0.label.hasPrefix("术语") }.map(\.id) == expectedIDs)
+            #expect(prompt.text.contains("Family match."))
+        }
+    }
+
+    @Test(arguments: ["a|", "^$", #"\s*"#, #"(a+)+"#, #"a.*a.*"#, #"a\1"#, #"a{1,1000}"#])
+    func unsafeOrEmptyPatternsAreRejected(pattern: String) {
+        #expect(throws: LLMRules.Issue.self) {
+            try LLMRules.compile(.init(name: "样例", pattern: pattern, prompt: "提示"))
+        }
+    }
+
+    @Test func onlyConfirmedChineseChangesScriptLocally() throws {
+        let zh = try #require(LLMLanguage(code: "ZH"))
+        let qualified = try LLMPipeline.plan("開啟 <code>繁體</code> 設定", explicitSource: "ZH-HANT", target: zh)
+        #expect(!qualified.needsModel)
+        #expect(try LLMPipeline.plan("設定", explicitSource: nil, target: zh).needsModel)
+        #expect(try LLMPipeline.plan("中文", explicitSource: "ZH-HANS", target: zh).needsModel)
+        #expect(try LLMPipeline.plan("%%\n🙂 %s <code>設定</code>", explicitSource: nil, target: zh).needsModel == false)
+    }
+
+    @Test func v2AndFreeKeepWireContractAndUseSeparatePolicy() async throws {
+        try await withHarness { store, llm, router, _, _ in
+            try store.update {
+                $0.authEnabled = true
+                $0.apiKey = "fixture"
+                $0.enabledLanguages = ["EN"]
+                $0.defaultTargetCode = "EN"
+                $0.forceDefaultTarget = true
+            }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+
+            let body = #"{"text":["This is English, and it has several words.","%%","設定"],"target_lang":"AUTO"}"#
+            let denied = await post(router, body, path: "/v2/translate", authenticated: false)
+            #expect(denied.status == 401)
+            let response = await post(router, body, path: "/v2/translate")
+            #expect(response.status == 200)
+            let json = try decode(response)
+            let rows = try #require(json["translations"] as? [[String: String]])
+            #expect(rows.compactMap { $0["text"] } == ["译：This is English, and it has several words.", "%%", "译：設定"])
+            #expect(rows.allSatisfy { $0.keys.sorted() == ["detected_source_language", "text"] })
+
+            let free = try decode(await post(router, #"{"text":"Music","source_lang":"EN","target_lang":"FR"}"#))
+            #expect(free["target_lang"] as? String == "FR")
+            #expect(free["method"] as? String == "Free")
+            #expect(free["alternatives"] is NSNull)
+            let v1 = try decode(await post(router, #"{"text":"打开檔案","source_lang":"ZH","target_lang":"ZH"}"#,
+                                         path: "/v1/translate"))
+            #expect(v1["data"] as? String == "打开档案")
+            #expect(v1["method"] as? String == "Pro")
+
+            let form = await post(router, "text=Hello&text=World&source_lang=EN&target_lang=ZH", path: "/v2/translate",
+                                  contentType: "application/x-www-form-urlencoded")
+            #expect(form.status == 200)
+            #expect(await post(router, #"{"text":[""],"target_lang":"JA"}"#, path: "/v2/translate").status == 400)
+            #expect(await post(router, #"{"text":"Hello","target_lang":"WRONG"}"#).status == 400)
+        }
+    }
+
+    @Test func modelSourceLanguageIsPassedOnlyWhenEnabledAndExplicit() async throws {
+        try await withHarness { _, llm, router, fake, _ in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            #expect(!llm.passExplicitSource)
+            let german = #"{"text":"Gift","source_lang":"DE","target_lang":"ZH"}"#
+            let english = #"{"text":"Gift","source_lang":"EN","target_lang":"ZH"}"#
+            let auto = #"{"text":"Gift","source_lang":"AUTO","target_lang":"ZH"}"#
+            let unspecified = #"{"text":"Gift","target_lang":"ZH"}"#
+            let baseline = "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\nGift"
+            #expect(try decode(await post(router, german))["source_lang"] as? String == "DE")
+            #expect(try decode(await post(router, english))["source_lang"] as? String == "EN")
+            #expect(await fake.prompts == [baseline, baseline])
+            llm.passExplicitSource = true
+            #expect(try decode(await post(router, german))["source_lang"] as? String == "DE")
+            #expect(try decode(await post(router, english))["source_lang"] as? String == "EN")
+            #expect(await post(router, auto).status == 200)
+            #expect(await post(router, unspecified).status == 200)
+            let prompts = await fake.prompts
+            try #require(prompts.count == 6)
+            #expect(prompts[2].contains("源语言：German"))
+            #expect(prompts[3].contains("源语言：English"))
+            #expect(Array(prompts.suffix(2)) == [baseline, baseline])
+        }
+    }
+
+    @Test func llmSettingsPersistIndependentlyOfAppleSettings() throws {
+        let suite = "in.ckyl.applemtdeeplx.tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stats = ServerStats()
+        let store = SettingsStore(defaults: defaults)
+        try store.update { $0.timeoutSeconds = 19 }
+        let llm = LLMController(stats: stats, defaults: defaults)
+        #if arch(x86_64)
+        #expect(!llm.available)
+        #endif
+        #expect(llm.queueTimeoutSeconds == 10)
+        #expect(llm.executionTimeoutSeconds == 30)
+        llm.passExplicitSource = true
+        llm.queueTimeoutSeconds = 1
+        llm.executionTimeoutSeconds = 60
+        let loaded = LLMController(stats: stats, defaults: defaults)
+        #expect(loaded.passExplicitSource)
+        #expect(loaded.queueTimeoutSeconds == 1)
+        #expect(loaded.executionTimeoutSeconds == 60)
+        #expect(SettingsStore(defaults: defaults).settings.timeoutSeconds == 19)
+    }
+
+    @Test func preparationAndSwitchKeepAppleAndDrainCapturedLLMRequests() async throws {
+        try await withHarness(queueLimit: 1) { store, llm, router, fake, stats in
+            try store.update { $0.defaultTargetCode = "ZH" }
+            let initial = try #require(store.settings.defaultTargetCode)
+            await fake.setPreparing(true)
+            llm.select(.llm)
+            #expect(llm.selected == .llm && llm.actual == .apple)
+            let body = #"{"text":"Hello world","source_lang":"EN","target_lang":"ZH"}"#
+            #expect(try decode(await post(router, body))["data"] as? String == "Apple:Hello world")
+            llm.pause()
+            #expect(llm.phase == .paused && llm.actual == .apple)
+            await fake.setPreparing(false)
+            llm.resume()
+            try await eventually { llm.actual == .llm }
+
+            var rules = LLMRules()
+            rules.globalEnabled = true
+            rules.globalPrompt = "first settings snapshot"
+            try llm.saveRules(rules)
+            await fake.setGenerating(true)
+            let inFlight = Task { await post(router, body) }
+            try await eventually { await stats.snapshot().running == 1 }
+            let later = #"{"text":"Still in order","source_lang":"EN","target_lang":"ZH"}"#
+            let queued = Task { await post(router, later) }
+            try await eventually { await stats.snapshot().queued == 1 }
+            rules.globalPrompt = "second settings snapshot"
+            try llm.saveRules(rules)
+            llm.select(.apple)
+            #expect(try decode(await post(router, body))["data"] as? String == "Apple:Hello world")
+            #expect(store.settings.defaultTargetCode == initial)
+            let preparations = await fake.preparations
+            llm.select(.llm)
+            #expect(llm.actual == .llm && llm.phase == .ready)
+            let full = await post(router, body)
+            #expect(full.status == 429)
+            #expect(full.headers["Retry-After"] == "1")
+            #expect(await fake.preparations == preparations)
+            #expect(await fake.selfTests == 1)
+            await fake.setGenerating(false)
+            #expect(try decode(await inFlight.value)["data"] as? String == "译：Hello world")
+            #expect(try decode(await queued.value)["data"] as? String == "译：Still in order")
+            let prompts = await fake.prompts
+            #expect(prompts.count == 2 && prompts.allSatisfy { $0.contains("first settings snapshot") })
+            #expect(prompts.first?.hasSuffix("Hello world") == true)
+            #expect(prompts.last?.hasSuffix("Still in order") == true)
+            #expect(llm.rules.globalPrompt == "second settings snapshot")
+        }
+    }
+
+    @Test func coldReselectionWaitsForPreviousWorkerBeforeSelfTest() async throws {
+        try await withHarness { _, llm, _, fake, stats in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            await fake.setGenerating(true)
+            await fake.holdCancelledWorker(true)
+            defer { Task { await fake.holdCancelledWorker(false) } }
+
+            let context = try #require(llm.acquire())
+            var hasLease = true
+            defer { if hasLease { llm.release() } }
+            let oldJob = Task {
+                try await context.queue.submit(timing: .total(.seconds(5))) { execution in
+                    _ = try await context.queue.generate(.init(prompt: "Previous job", maxTokens: 10, greedy: true), execution)
+                    return LLMTranslation(results: [])
+                }
+            }
+            defer { oldJob.cancel() }
+            try await eventually { await fake.prompts.count == 1 }
+            oldJob.cancel()
+            await #expect(throws: TranslationEngineError.self) { try await oldJob.value }
+            llm.release()
+            hasLease = false
+            try await eventually { await fake.cancelledCalls == 1 }
+
+            llm.select(.apple)
+            llm.select(.llm)
+            try await eventually { await fake.preparations == 2 }
+            #expect(llm.actual == .apple && llm.phase == .checking)
+            #expect(await stats.snapshot().running == 1)
+            #expect(await fake.selfTests == 1)
+            await fake.holdCancelledWorker(false)
+            try await eventually { llm.actual == .llm }
+            #expect(llm.phase == .ready)
+            #expect(await fake.selfTests == 2)
+        }
+    }
+
+    @Test func malformedModelResultFailsWholeBatchAfterOneRetry() async throws {
+        try await withHarness { _, llm, router, fake, _ in
+            await fake.setFailing(true)
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let response = await post(
+                router, #"{"text":["%%","Show %s before continuing"],"target_lang":"ZH"}"#, path: "/v2/translate")
+            #expect(response.status == 503)
+            #expect(try decode(response)["translations"] == nil)
+            #expect(await fake.greedy == [true, false])
+        }
+    }
+
+    @Test func queueFullAndDeadlineUseTheExistingRetryResponse() async throws {
+        try await withHarness(queueLimit: 1) { _, llm, router, fake, stats in
+            llm.executionTimeoutSeconds = 1
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            await fake.setGenerating(true)
+            let body = #"{"text":"Hello world","source_lang":"EN","target_lang":"ZH"}"#
+            let inFlight = Task { await post(router, body) }
+            try await eventually { await stats.snapshot().running == 1 }
+            let queued = Task { await post(router, body) }
+            try await eventually { await stats.snapshot().queued == 1 }
+
+            let full = await post(router, body)
+            #expect(full.status == 429)
+            #expect(full.headers["Retry-After"] == "1")
+            queued.cancel()
+            #expect(await queued.value.status == 429)
+            let timeout = await inFlight.value
+            #expect(timeout.status == 429)
+            #expect(timeout.headers["Retry-After"] == "1")
+            await fake.setGenerating(false)
+            #expect(await post(router, body).status == 200)
+        }
+    }
+
+    @Test func executionGetsItsOwnTimeAfterWaiting() async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            llm.executionTimeoutSeconds = 5
+            llm.queueTimeoutSeconds = 3
+            await fake.setGenerating(true)
+            let first = Task { await post(router, #"{"text":"First document","target_lang":"ZH"}"#) }
+            try await eventually { await stats.snapshot().running == 1 }
+            llm.executionTimeoutSeconds = 1
+            let second = Task { await post(router, #"{"text":"Second document","target_lang":"ZH"}"#) }
+            try await eventually { await stats.snapshot().queued == 1 }
+            try await Task.sleep(for: .milliseconds(1100))
+            await fake.setGenerating(false)
+            #expect(await first.value.status == 200)
+            #expect(await second.value.status == 200)
+        }
+    }
+
+    @Test func loopbackQueuedDisconnectAndWaitTimeoutNeverReachModel() async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.queueTimeoutSeconds = 5
+            llm.executionTimeoutSeconds = 10
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let port = try #require(server.port)
+            await fake.setGenerating(true)
+
+            let active = try LoopbackHTTPClient(port: port)
+            try active.post(#"{"text":"Active translation","target_lang":"ZH"}"#, close: true)
+            try await eventually { await fake.prompts.count == 1 }
+
+            let disconnected = try LoopbackHTTPClient(port: port)
+            try disconnected.post(#"{"text":"Disconnected document","target_lang":"ZH"}"#)
+            try await eventually { await stats.snapshot().queued == 1 }
+            try disconnected.reset()
+            try await eventually { await stats.snapshot().queued == 0 }
+
+            llm.queueTimeoutSeconds = 1
+            let expired = try LoopbackHTTPClient(port: port)
+            try expired.post(#"{"text":"Expired document","target_lang":"ZH"}"#, close: true)
+            let timeout = try #require(try await expired.response())
+            #expect(timeout.status == 429)
+            #expect(timeout.headers["Retry-After"] == "1")
+            #expect(await fake.prompts.count == 1)
+            await fake.setGenerating(false)
+            #expect(try await active.response()?.status == 200)
+            #expect(try await active.response() == nil)
+            #expect(await fake.prompts.count == 1)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func loopbackRunningCancellationStopsBatchAndKeepsSlotUntilWorkerReturns(disconnect: Bool) async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.executionTimeoutSeconds = disconnect ? 5 : 1
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let port = try #require(server.port)
+            await fake.setGenerating(true)
+            await fake.holdCancelledWorker(true)
+            defer { Task { await fake.holdCancelledWorker(false) } }
+            let active = try LoopbackHTTPClient(port: port)
+            try active.post(
+                #"{"text":["Show %s first","Later paragraph"],"target_lang":"ZH"}"#, path: "/v2/translate")
+            try await eventually { await fake.prompts.count == 1 }
+            if disconnect {
+                try active.reset()
+            } else {
+                let timeout = try #require(try await active.response())
+                #expect(timeout.status == 429)
+                #expect(timeout.headers["Retry-After"] == "1")
+                #expect(timeout.headers["Connection"] == "keep-alive")
+            }
+            try await eventually { await fake.cancelledCalls == 1 }
+
+            let next = disconnect ? try LoopbackHTTPClient(port: port) : active
+            try next.post(#"{"text":"Next request","target_lang":"ZH"}"#, close: true)
+            try await eventually { await stats.snapshot().queued == 1 }
+            #expect(await fake.prompts.count == 1)
+            await fake.setGenerating(false)
+            await fake.holdCancelledWorker(false)
+            let response = try #require(try await next.response())
+            #expect(response.status == 200)
+            #expect(try decode(response)["data"] as? String == "译：Next request")
+            #expect(await fake.greedy == [true, true])
+        }
+    }
+
+    @Test func loopbackHalfCloseFinishesPipelineAndDiscardsIncompleteRequest() async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let port = try #require(server.port)
+            await fake.setGenerating(true)
+            let blocker = try LoopbackHTTPClient(port: port)
+            try blocker.post(#"{"text":"Block execution slot","target_lang":"ZH"}"#, close: true)
+            try await eventually { await fake.prompts.count == 1 }
+
+            let client = try LoopbackHTTPClient(port: port)
+            try client.post(#"{"text":"First after FIN","target_lang":"ZH"}"#)
+            try await eventually { await stats.snapshot().queued == 1 }
+            try client.post(#"{"text":"Second after FIN","target_lang":"ZH"}"#, path: "/v1/translate")
+            try client.send("POST /translate HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20\r\n\r\n{")
+            try client.endWrites()
+            await fake.setGenerating(false)
+
+            let first = try #require(try await client.response())
+            let second = try #require(try await client.response())
+            #expect(first.status == 200 && second.status == 200)
+            #expect(try decode(first)["data"] as? String == "译：First after FIN")
+            #expect(try decode(second)["data"] as? String == "译：Second after FIN")
+            #expect(try decode(second)["method"] as? String == "Pro")
+            #expect(try await client.response() == nil)
+            #expect(try await blocker.response()?.status == 200)
+            #expect(await fake.prompts.count == 3)
+        }
+    }
+
+    @Test func loopbackPipeliningAndKeepAlivePreserveOrderAndAppleStillAnswersAfterEOF() async throws {
+        try await withHarness { _, llm, router, fake, _ in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let port = try #require(server.port)
+            let client = try LoopbackHTTPClient(port: port)
+            await fake.setGenerating(true)
+            try client.post(#"{"text":"First response","target_lang":"ZH"}"#)
+            try await eventually { await fake.prompts.count == 1 }
+            try client.post(#"{"text":"Second response","target_lang":"ZH"}"#, path: "/v1/translate")
+            await fake.setGenerating(false)
+            let first = try #require(try await client.response())
+            let second = try #require(try await client.response())
+            #expect(try decode(first)["data"] as? String == "译：First response")
+            #expect(first.headers["Connection"] == "keep-alive")
+            #expect(try decode(second)["data"] as? String == "译：Second response")
+            #expect(try decode(second)["method"] as? String == "Pro")
+
+            try client.post(#"{"text":["Third response"],"target_lang":"ZH"}"#, path: "/v2/translate", close: true)
+            let third = try #require(try await client.response())
+            #expect(try decode(third)["translations"] as? [[String: String]] ==
+                    [["text": "译：Third response", "detected_source_language": "EN"]])
+            #expect(third.headers["Connection"] == "close")
+            #expect(try await client.response() == nil)
+
+            llm.select(.apple)
+            let legacy = try LoopbackHTTPClient(port: port)
+            try legacy.post(#"{"text":"Legacy response","source_lang":"EN","target_lang":"ZH"}"#)
+            try legacy.endWrites()
+            let apple = try #require(try await legacy.response())
+            #expect(try decode(apple)["data"] as? String == "Apple:Legacy response")
+            #expect(try await legacy.response() == nil)
+            #expect(await fake.prompts.count == 3)
+        }
+    }
+
+    @Test func workerDeliversShortFramesAndExitsBeforeNextJobAfterCancellation() async throws {
+        let fixture = URL.temporaryDirectory.appending(path: "llm-worker-fixture-\(UUID())")
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let scriptedWorker = fixture.appending(path: "worker")
+        let pidFile = fixture.appending(path: "active")
+        let script = """
+            #!/bin/sh
+            while IFS= read -r request; do
+                case "$request" in
+                    *'"hold"'*) printf '%s\\n' "$$" > "$1/active" ;;
+                    *) printf '%s' '{"stop":"end",'; printf '%s\\n' '"text":"reply"}' ;;
+                esac
+            done
+            """
+        try Data(script.utf8).write(to: scriptedWorker)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptedWorker.path)
+        let client = LLMWorkerClient(executable: scriptedWorker, model: fixture)
+        let queue = LLMQueue(stats: ServerStats(), generate: client.generate, unload: client.unload)
+        do {
+            for _ in 0..<2 {
+                let output = try await queue.submit(timing: .total(.seconds(5))) { execution in
+                    let model = try await client.generate(.init(prompt: "fixture", maxTokens: 4, greedy: true), execution)
+                    return LLMTranslation(results: [.init(text: model.text, detectedSourceCode: "EN")])
+                }
+                #expect(output.results.map(\.text) == ["reply"])
+            }
+            let held = Task {
+                try await queue.submit(timing: .total(.seconds(5))) { execution in
+                    _ = try await queue.generate(.init(prompt: "hold", maxTokens: 4, greedy: true), execution)
+                    return LLMTranslation(results: [])
+                }
+            }
+            defer { held.cancel() }
+            func readPID() -> Int32? {
+                guard let value = try? String(contentsOf: pidFile, encoding: .utf8),
+                      let pid = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 0
+                else { return nil }
+                return pid
+            }
+            try await eventually { readPID() != nil }
+            let pid = try #require(readPID())
+            held.cancel()
+            await #expect(throws: TranslationEngineError.self) { try await held.value }
+            let next = try await queue.submit(timing: .total(.seconds(5))) { execution in
+                let exited = Darwin.kill(pid, 0) == -1 && errno == ESRCH
+                #expect(exited)
+                let reply = try await queue.generate(.init(prompt: "fixture", maxTokens: 4, greedy: true), execution)
+                return LLMTranslation(results: [.init(text: reply.text, detectedSourceCode: "EN")])
+            }
+            #expect(next.results.map(\.text) == ["reply"])
+            await client.unload()
+        } catch {
+            await client.unload()
+            throw error
+        }
+    }
+
+    @Test func modelStagingRejectsWrongDigestAndInstallsVerifiedFilesAtomically() async throws {
+        let root = URL.temporaryDirectory.appending(path: "LLMMT-model-\(UUID())")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: root) }
+        let model = LLMModelStore(root: root, assets: [
+            .init(name: "config.json", bytes: 3,
+                  sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        ])
+        let staged = model.staging.appending(path: "config.json")
+        try fm.createDirectory(at: model.staging, withIntermediateDirectories: true)
+        try Data("xyz".utf8).write(to: staged)
+        await #expect(throws: LLMModelStore.Failure.self) { try await model.prepare { _ in } }
+        #expect(!fm.fileExists(atPath: model.installed.path))
+        #expect(!fm.fileExists(atPath: staged.path))
+        try Data("abc".utf8).write(to: staged)
+        #expect(try await model.prepare { _ in } == model.installed)
+        #expect(!fm.fileExists(atPath: model.staging.path))
+        #expect(try await model.prepare { _ in } == model.installed)
+        try model.remove()
+        #expect(!fm.fileExists(atPath: model.installed.path))
+    }
+
+    private func segment(_ text: String) throws -> LLMFormat.Segment? {
+        try LLMFormat.split(text).compactMap { if case .text(let segment) = $0 { segment } else { nil } }.first
+    }
+
+    private func simplify(_ source: String) async throws -> String {
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let document = try LLMPipeline.plan(source, explicitSource: "ZH-HANT", target: target)
+        #expect(!document.needsModel)
+        let result = try await LLMPipeline.translate(
+            [document], target: target, rules: LLMRules().compiled(), includeDiagnostics: false
+        ) { _ in
+            Issue.record("A confirmed Chinese script conversion should stay local.")
+            return LLMWorkerReply(stop: .failure)
+        }
+        return try #require(result.results.first?.text)
+    }
+
+    private func eventually(_ predicate: @MainActor () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !(await predicate()) {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    private func withHarness(
+        queueLimit: Int = LLMQueue.defaultQueueLimit,
+        _ test: @MainActor (SettingsStore, LLMController, Router, FakeWorker, ServerStats) async throws -> Void
+    ) async throws {
+        let suite = "in.ckyl.applemtdeeplx.tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = SettingsStore(defaults: defaults)
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        let llm = LLMController(stats: stats, defaults: defaults,
+                                prepare: { _ in try await fake.prepare() },
+                                makeQueue: { _ in
+                                    LLMQueue(stats: stats, queueLimit: queueLimit) { request, _ in
+                                        try await fake.translate(request)
+                                    }
+                                },
+                                languages: { ["zh-Hans-CN", "en-US"] })
+        llm.restoreSelection()
+        let handler = DeepLXHandler(store: store, llm: llm) { texts, _, _ in
+            texts.map { TranslationResult(text: "Apple:\($0)", detectedSourceCode: "EN") }
+        }
+        let router = Router(handler: handler, authGuard: AuthGuard())
+        #expect(llm.actual == .apple)
+        #expect(await fake.preparations == 0)
+        defer { llm.select(.apple) }
+        try await test(store, llm, router, fake, stats)
+    }
+
+    private func post(
+        _ router: Router, _ text: String, path: String = "/translate", authenticated: Bool = true,
+        contentType: String = "application/json"
+    ) async -> HTTPResponse {
+        var headers = ["content-type": contentType]
+        if authenticated { headers["authorization"] = "Bearer fixture" }
+        return await router.handle(HTTPRequest(method: "POST", path: path, query: [:], headers: headers, body: Data(text.utf8)))
+    }
+
+    private func decode(_ response: HTTPResponse) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    }
+}
+
+private actor FakeWorker {
+    var preparations = 0
+    var selfTests = 0
+    var prompts: [String] = []
+    var greedy: [Bool] = []
+    var cancelledCalls = 0
+    private var preparing = false
+    private var generating = false
+    private var failing = false
+    private var holdingCancelledWorker = false
+    private var exitWaiter: CheckedContinuation<Void, Never>?
+
+    func setPreparing(_ value: Bool) { preparing = value }
+    func setGenerating(_ value: Bool) { generating = value }
+    func setFailing(_ value: Bool) { failing = value }
+    func holdCancelledWorker(_ value: Bool) {
+        holdingCancelledWorker = value
+        if !value {
+            exitWaiter?.resume()
+            exitWaiter = nil
+        }
+    }
+
+    func prepare() async throws -> URL {
+        preparations += 1
+        while preparing { try await Task.sleep(for: .milliseconds(2)) }
+        return URL.temporaryDirectory
+    }
+
+    func translate(_ request: LLMWorkerRequest) async throws -> LLMWorkerReply {
+        if request.prompt.hasSuffix("Good morning.") {
+            selfTests += 1
+            return LLMWorkerReply(text: "早上好。", stop: .end)
+        }
+        prompts.append(request.prompt)
+        greedy.append(request.greedy)
+        do {
+            while generating { try await Task.sleep(for: .milliseconds(2)) }
+        } catch {
+            cancelledCalls += 1
+            if holdingCancelledWorker { await withCheckedContinuation { exitWaiter = $0 } }
+            throw error
+        }
+        if failing { return LLMWorkerReply(text: "漏掉占位符", stop: .end) }
+        let body = request.prompt.components(separatedBy: "\n\n").last ?? ""
+        return LLMWorkerReply(text: "译：\(body)", stop: .end)
+    }
+}

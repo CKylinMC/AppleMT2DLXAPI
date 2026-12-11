@@ -23,6 +23,13 @@ final class HTTPRequestParser {
 
     private static let headerTerminator = Data("\r\n\r\n".utf8)
 
+    /// 翻译期间只暂存下一请求的字节，当前响应写完以后再解析。
+    var remainingCapacity: Int { Self.maxHeaderSize + Self.maxBodySize - buffer.count }
+
+    func bufferPending(_ data: Data) {
+        buffer.append(data)
+    }
+
     /// 追加网络读取的字节并尝试解析。
     func append(_ data: Data) -> Outcome {
         buffer.append(data)

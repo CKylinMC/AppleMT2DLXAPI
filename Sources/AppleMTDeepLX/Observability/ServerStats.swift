@@ -12,6 +12,8 @@ actor ServerStats {
 
     private var running = 0
     private var queued = 0
+    private var llmRunning = 0
+    private var llmQueued = 0
     private var completed = 0
     private var rejected = 0
     private var failed = 0
@@ -19,6 +21,11 @@ actor ServerStats {
     func setGauges(running: Int, queued: Int) {
         self.running = running
         self.queued = queued
+    }
+
+    func setLLMGauges(running: Int, queued: Int) {
+        llmRunning = running
+        llmQueued = queued
     }
 
     func recordCompleted(count: Int = 1) {
@@ -41,6 +48,8 @@ actor ServerStats {
     }
 
     func snapshot() -> Snapshot {
-        Snapshot(running: running, queued: queued, completed: completed, rejected: rejected, failed: failed)
+        Snapshot(
+            running: running + llmRunning, queued: queued + llmQueued,
+            completed: completed, rejected: rejected, failed: failed)
     }
 }

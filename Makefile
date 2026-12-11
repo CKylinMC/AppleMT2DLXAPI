@@ -1,6 +1,11 @@
 APP = AppleMTDeepLX
 SCHEME = $(APP)
+TEST_SCHEME = AppleMTDeepLXTests
+TEST_ARCH ?= $(shell uname -m)
 DERIVED = .build-derived
+RESOLVED = $(APP).xcodeproj/project.xcworkspace/xcshareddata/swiftpm
+XCODE_PROJECT = xcodebuild -project $(APP).xcodeproj -derivedDataPath $(DERIVED) -onlyUsePackageVersionsFromResolvedFile
+XCODE_BUILD = $(XCODE_PROJECT) -scheme $(SCHEME)
 
 .PHONY: all generate build test run release clean bump
 
@@ -9,18 +14,20 @@ all: generate build
 ## 生成 Xcode 工程（需要 xcodegen：brew install xcodegen）
 generate:
 	xcodegen generate
+	mkdir -p $(RESOLVED)
+	cp Package.resolved $(RESOLVED)/Package.resolved
 
 ## Debug 构建
 build: generate
-	xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) build
+	$(XCODE_BUILD) -configuration Debug build
 
-## API 路由与语言策略回归（无须语言包）
+## API、语言策略和 LLMMT 回归（无须语言包或模型；可用 TEST_ARCH=x86_64）
 test: generate
-	xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -configuration Debug -derivedDataPath $(DERIVED) -destination 'platform=macOS' test
+	$(XCODE_PROJECT) -scheme $(TEST_SCHEME) -configuration Debug -destination 'platform=macOS,arch=$(TEST_ARCH)' test
 
 ## Release 构建
 release: generate
-	xcodebuild -project $(APP).xcodeproj -scheme $(SCHEME) -configuration Release -derivedDataPath $(DERIVED) build
+	$(XCODE_BUILD) -configuration Release build
 
 ## 构建并直接运行（必须在本机运行，Translation 不支持模拟器）
 run: build

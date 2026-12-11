@@ -320,7 +320,7 @@ actor TranslationScheduler {
     }
 
     /// 将框架错误映射为带 HTTP 语义的引擎错误。
-    private static func mapEngineError(_ error: any Error) -> TranslationEngineError {
+    static func mapEngineError(_ error: any Error) -> TranslationEngineError {
         if let engineError = error as? TranslationEngineError {
             return engineError
         }

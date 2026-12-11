@@ -2,7 +2,8 @@ import Foundation
 
 /// O(1) 路由表：method + path 哈希查找。
 final class Router: Sendable {
-    typealias Handler = @Sendable (HTTPRequest) async -> HTTPResponse
+    typealias StartDisconnectMonitoring = @Sendable () async throws -> Void
+    private typealias Handler = @Sendable (HTTPRequest, StartDisconnectMonitoring?) async -> HTTPResponse
 
     private struct RouteKey: Hashable {
         let method: String
@@ -15,25 +16,25 @@ final class Router: Sendable {
     init(handler: DeepLXHandler, authGuard: AuthGuard) {
         self.handler = handler
         self.table = [
-            RouteKey(method: "POST", path: "/translate"): { request in
-                await handler.handleFreeTranslate(request, authGuard: authGuard, method: "Free")
+            RouteKey(method: "POST", path: "/translate"): { request, monitor in
+                await handler.handleFreeTranslate(request, authGuard: authGuard, method: "Free", monitor: monitor)
             },
-            RouteKey(method: "POST", path: "/v1/translate"): { request in
+            RouteKey(method: "POST", path: "/v1/translate"): { request, monitor in
                 // DeepLX Pro 端点：请求格式与 free 一致，响应 method 回填 "Pro"
-                await handler.handleFreeTranslate(request, authGuard: authGuard, method: "Pro")
+                await handler.handleFreeTranslate(request, authGuard: authGuard, method: "Pro", monitor: monitor)
             },
-            RouteKey(method: "POST", path: "/v2/translate"): { request in
-                await handler.handleV2Translate(request, authGuard: authGuard)
+            RouteKey(method: "POST", path: "/v2/translate"): { request, monitor in
+                await handler.handleV2Translate(request, authGuard: authGuard, monitor: monitor)
             },
-            RouteKey(method: "GET", path: "/"): { _ in
+            RouteKey(method: "GET", path: "/"): { _, _ in
                 handler.rootInfo()
             },
         ]
     }
 
-    func handle(_ request: HTTPRequest) async -> HTTPResponse {
+    func handle(_ request: HTTPRequest, monitor: StartDisconnectMonitoring? = nil) async -> HTTPResponse {
         if let route = table[RouteKey(method: request.method, path: request.path)] {
-            return await route(request)
+            return await route(request, monitor)
         }
         // 已知路径但方法不符 → 405；其余 → 404
         let knownPath = table.keys.contains { $0.path == request.path }

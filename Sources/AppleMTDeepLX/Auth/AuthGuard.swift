@@ -5,15 +5,8 @@ import Foundation
 /// - `Authorization: Bearer <key>`（DeepLX 风格）
 /// - `Authorization: DeepL-Auth-Key <key>`（DeepL 官方 v2 风格）
 struct AuthGuard: Sendable {
-    private let store: SettingsStore
-
-    init(store: SettingsStore) {
-        self.store = store
-    }
-
     /// 返回 nil 表示通过；否则为 401 响应。
-    func authorize(_ request: HTTPRequest) async -> HTTPResponse? {
-        let settings = await MainActor.run { store.settings }
+    func authorize(_ request: HTTPRequest, settings: AppSettings) -> HTTPResponse? {
         guard settings.authEnabled else { return nil }
 
         let key = settings.apiKey

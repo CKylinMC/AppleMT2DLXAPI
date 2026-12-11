@@ -15,16 +15,23 @@ final class DeepLXHandler: Sendable {
     private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "DeepLX")
     private let store: SettingsStore
     private let translate: Translate
+    private let llm: LLMController?
+    private let applePreview: AppleMTPreview
 
-    convenience init(scheduler: TranslationScheduler, store: SettingsStore) {
-        self.init(store: store) { texts, source, target in
+    convenience init(scheduler: TranslationScheduler, store: SettingsStore, llm: LLMController) {
+        self.init(store: store, llm: llm) { texts, source, target in
             try await scheduler.translate(texts: texts, source: source, target: target)
         }
     }
 
-    init(store: SettingsStore, translate: @escaping Translate) {
+    init(
+        store: SettingsStore, llm: LLMController? = nil,
+        applePreview: AppleMTPreview = .init(), translate: @escaping Translate
+    ) {
         self.store = store
+        self.llm = llm
         self.translate = translate
+        self.applePreview = applePreview
     }
 
     // MARK: - 端点入口
@@ -40,9 +47,11 @@ final class DeepLXHandler: Sendable {
 
     /// DeepLX free / v1 端点（单文本）。
     func handleFreeTranslate(
-        _ request: HTTPRequest, authGuard: AuthGuard, method: String
+        _ request: HTTPRequest, authGuard: AuthGuard, method: String, monitor: Router.StartDisconnectMonitoring?
     ) async -> HTTPResponse {
-        if let denied = await authGuard.authorize(request) { return denied }
+        let snapshot = await snapshot()
+        defer { release(snapshot) }
+        if let denied = authGuard.authorize(request, settings: snapshot.settings) { return denied }
 
         guard let dto = try? JSONDecoder().decode(FreeTranslateRequest.self, from: request.body) else {
             return errorResponse(400, "invalid request body")
@@ -53,7 +62,7 @@ final class DeepLXHandler: Sendable {
         }
 
         return await translateAndRespond(
-            texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang
+            texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot, monitor: monitor
         ) { results, targetEcho in
             let result = results[0]
             return FreeTranslateResponse(
@@ -68,9 +77,11 @@ final class DeepLXHandler: Sendable {
 
     /// DeepL 官方 v2 端点（文本数组，JSON 或 form-urlencoded）。
     func handleV2Translate(
-        _ request: HTTPRequest, authGuard: AuthGuard
+        _ request: HTTPRequest, authGuard: AuthGuard, monitor: Router.StartDisconnectMonitoring?
     ) async -> HTTPResponse {
-        if let denied = await authGuard.authorize(request) { return denied }
+        let snapshot = await snapshot()
+        defer { release(snapshot) }
+        if let denied = authGuard.authorize(request, settings: snapshot.settings) { return denied }
 
         guard let dto = decodeV2Body(request) else {
             return errorResponse(400, "invalid request body")
@@ -83,7 +94,7 @@ final class DeepLXHandler: Sendable {
         }
 
         return await translateAndRespond(
-            texts: dto.text, sourceLang: dto.source_lang, targetLang: dto.target_lang
+            texts: dto.text, sourceLang: dto.source_lang, targetLang: dto.target_lang, snapshot: snapshot, monitor: monitor
         ) { results, _ in
             V2TranslateResponse(translations: results.map {
                 V2TranslationItem(detected_source_language: $0.detectedSourceCode, text: $0.text)
@@ -93,14 +104,84 @@ final class DeepLXHandler: Sendable {
 
     // MARK: - 核心流程
 
+    private struct RequestSnapshot: Sendable {
+        let settings: AppSettings
+        let llm: LLMRequestContext?
+    }
+
+    private struct InvalidRequest: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private func snapshot() async -> RequestSnapshot {
+        await MainActor.run {
+            RequestSnapshot(settings: store.settings, llm: llm?.acquire())
+        }
+    }
+
+    private func release(_ snapshot: RequestSnapshot) {
+        if snapshot.llm != nil, let llm { Task { @MainActor in llm.release() } }
+    }
+
+    struct TestOutput: Sendable {
+        let engine: TranslationBackend
+        let target: String
+        let translation: LLMTranslation
+    }
+
+    /// 本机设置页沿用实际引擎与语言决策；AppleMT 试译使用独占会话。
+    func testTranslation(text: String, source: String?, target: String?) async throws -> TestOutput {
+        try Task.checkCancellation()
+        guard !text.isEmpty else { throw InvalidRequest(message: "请输入待译文本。") }
+        let snapshot = await snapshot()
+        defer { release(snapshot) }
+        let (translation, echo) = try await runTranslation(
+            texts: [text], sourceLang: source, targetLang: target, snapshot: snapshot, includeDiagnostics: true)
+        try Task.checkCancellation()
+        return TestOutput(engine: snapshot.llm == nil ? .apple : .llm, target: echo, translation: translation)
+    }
+
     private func translateAndRespond<Payload: Encodable>(
         texts: [String],
         sourceLang: String?,
         targetLang: String?,
+        snapshot: RequestSnapshot,
+        monitor: Router.StartDisconnectMonitoring?,
         buildPayload: ([TranslationResult], _ targetEcho: String) -> Payload
     ) async -> HTTPResponse {
-        // 读取语言策略快照（请求级生效，无需重启服务）
-        let settings = await MainActor.run { store.settings }
+        do {
+            let (translation, targetEcho) = try await runTranslation(
+                texts: texts, sourceLang: sourceLang, targetLang: targetLang, snapshot: snapshot, monitor: monitor)
+            return .jsonEncoded(buildPayload(translation.results, targetEcho))
+        } catch let invalid as InvalidRequest {
+            return errorResponse(400, invalid.message)
+        } catch let engineError as TranslationEngineError {
+            logger.warning("翻译请求失败（\(engineError.httpStatus)）：\(engineError.userMessage, privacy: .public)")
+            return errorResponse(engineError.httpStatus, engineError.userMessage)
+        } catch {
+            logger.error("翻译请求异常：\(error.localizedDescription, privacy: .public)")
+            return errorResponse(503, "translation failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func runTranslation(
+        texts: [String], sourceLang: String?, targetLang: String?, snapshot: RequestSnapshot,
+        includeDiagnostics: Bool = false, monitor: Router.StartDisconnectMonitoring? = nil
+    ) async throws -> (LLMTranslation, String) {
+        if let context = snapshot.llm {
+            return try await runLLM(
+                texts: texts, sourceLang: sourceLang, targetLang: targetLang, context: context,
+                includeDiagnostics: includeDiagnostics, monitor: monitor)
+        }
+        return try await runAppleMT(
+            texts: texts, sourceLang: sourceLang, targetLang: targetLang, settings: snapshot.settings,
+            isPreview: includeDiagnostics)
+    }
+
+    private func runAppleMT(
+        texts: [String], sourceLang: String?, targetLang: String?, settings: AppSettings, isPreview: Bool
+    ) async throws -> (LLMTranslation, String) {
         let policy = LanguagePolicy(settings: settings)
 
         // 非文字项绕过检测与翻译，结果按原始下标回填。
@@ -111,7 +192,7 @@ final class DeepLXHandler: Sendable {
         case .success(let descriptor):
             source = descriptor
         case .failure(let message):
-            return errorResponse(400, message)
+            throw InvalidRequest(message: message)
         }
 
         let targetLocale: Locale.Language
@@ -123,39 +204,68 @@ final class DeepLXHandler: Sendable {
             targetLocale = resolvedLocale
             targetEcho = resolvedEcho
         case .failure(let message):
-            return errorResponse(400, message)
+            throw InvalidRequest(message: message)
         }
 
-        do {
-            let sourceCode = LanguageCodes.deeplCode(for: source.locale)
-            var results = texts.map { TranslationResult(text: $0, detectedSourceCode: sourceCode) }
-            if let script = policy.chineseScriptConversion(source: source.locale, targetCode: targetEcho) {
-                for index in textIndices {
-                    results[index] = TranslationResult(
-                        text: try script.convert(texts[index]), detectedSourceCode: sourceCode)
-                }
-            } else if !languageTexts.isEmpty,
-                      !source.canUseSameLanguageTarget(targetLocale, policy: policy) {
-                let translated = try await translate(languageTexts, source.locale, targetLocale)
-                for (index, result) in zip(textIndices, translated) {
-                    results[index] = result
-                }
+        let sourceCode = LanguageCodes.deeplCode(for: source.locale)
+        var results = texts.map { TranslationResult(text: $0, detectedSourceCode: sourceCode) }
+        if let script = policy.chineseScriptConversion(source: source.locale, targetCode: targetEcho) {
+            for index in textIndices {
+                results[index] = TranslationResult(
+                    text: try script.convert(texts[index]), detectedSourceCode: sourceCode)
             }
-            return .jsonEncoded(buildPayload(results, targetEcho))
-        } catch let engineError as TranslationEngineError {
-            var extraHeaders: [String: String] = [:]
-            if engineError.httpStatus == 429 {
-                extraHeaders["Retry-After"] = "1"
+        } else if !languageTexts.isEmpty,
+                  !source.canUseSameLanguageTarget(targetLocale, policy: policy) {
+            let translated = if isPreview {
+                try await applePreview.translate(
+                    texts: languageTexts, source: source.locale, target: targetLocale, timeoutSeconds: settings.timeoutSeconds)
+            } else {
+                try await translate(languageTexts, source.locale, targetLocale)
             }
-            logger.warning("翻译请求失败（\(engineError.httpStatus)）：\(engineError.userMessage, privacy: .public)")
-            return .jsonEncoded(
-                status: engineError.httpStatus,
-                DeepLXErrorResponse(code: engineError.httpStatus, message: engineError.userMessage),
-                extraHeaders: extraHeaders)
-        } catch {
-            logger.error("翻译请求异常：\(error.localizedDescription, privacy: .public)")
-            return errorResponse(503, "translation failed: \(error.localizedDescription)")
+            for (index, result) in zip(textIndices, translated) {
+                results[index] = result
+            }
         }
+        return (LLMTranslation(results: results), targetEcho)
+    }
+
+    private func runLLM(
+        texts: [String], sourceLang: String?, targetLang: String?, context: LLMRequestContext,
+        includeDiagnostics: Bool, monitor: Router.StartDisconnectMonitoring?
+    ) async throws -> (LLMTranslation, String) {
+        guard LanguageCodes.isValidSourceCode(sourceLang) else {
+            throw InvalidRequest(message: "unsupported source_lang \"\(sourceLang ?? "")\"; \(LanguageCodes.validCodesMessage)")
+        }
+        let normalizedSource = sourceLang?.trimmingCharacters(in: .whitespaces).uppercased()
+        let source = normalizedSource == "AUTO" || normalizedSource == "" ? nil : normalizedSource
+        let normalizedTarget = targetLang?.trimmingCharacters(in: .whitespaces).uppercased()
+        let target: LLMLanguage
+        if let code = normalizedTarget, !code.isEmpty, code != "AUTO" {
+            guard LanguageCodes.isValidTargetCode(code), let language = LLMLanguage(code: code) else {
+                throw InvalidRequest(message: "unsupported target_lang \"\(targetLang ?? code)\"; \(LanguageCodes.validCodesMessage)")
+            }
+            target = language
+        } else {
+            guard let language = LLMLanguage.systemTarget(context.preferredLanguages) else {
+                throw InvalidRequest(message: "LLMMT does not support the system languages; specify target_lang")
+            }
+            target = language
+        }
+
+        try await monitor?()
+        let modelSource = context.passExplicitSource ? source.flatMap(LLMLanguage.init(code:)) : nil
+        let translation = try await context.queue.submit(timing: context.timing, counted: !includeDiagnostics) { execution in
+            let documents = try texts.map {
+                try LLMPipeline.plan($0, explicitSource: source, target: target, checkCancellation: execution.check)
+            }
+            return try await LLMPipeline.translate(
+                documents, target: target, rules: context.rules, includeDiagnostics: includeDiagnostics,
+                modelSource: modelSource, checkCancellation: execution.check
+            ) { request in
+                try await context.queue.generate(request, execution)
+            }
+        }
+        return (translation, target.code)
     }
 
     private static func containsLetter(_ text: String) -> Bool {

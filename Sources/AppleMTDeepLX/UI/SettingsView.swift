@@ -18,7 +18,11 @@ struct SettingsView: View {
 
     var body: some View {
         content
-            .task { supportStatuses = await LanguageSupportProbe.scan(codes: LanguageCodes.validTargetCodes) }
+            .task(id: appState.llm.selected) {
+                if appState.llm.selected == .apple {
+                    supportStatuses = await LanguageSupportProbe.scan(codes: LanguageCodes.validTargetCodes)
+                }
+            }
             .alert("配置错误", isPresented: errorAlertBinding) {
                 Button("好", role: .cancel) {}
             } message: {
@@ -59,7 +63,12 @@ struct SettingsView: View {
                 case .network:
                     networkSection
                 case .translation:
-                    translationSection
+                    engineSection
+                    if appState.llm.selected == .apple {
+                        translationSection
+                    } else {
+                        LLMSettingsSections(controller: appState.llm, handler: appState.handler)
+                    }
                 case .language:
                     languageSection
                 case .autoLang:
@@ -109,6 +118,24 @@ struct SettingsView: View {
                 Text("局域网内其他设备可访问本服务，建议同时开启鉴权。")
                     .font(.footnote)
                     .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var engineSection: some View {
+        Section("翻译引擎") {
+            Picker("所选引擎", selection: Binding(get: { appState.llm.selected }, set: appState.llm.select)) {
+                Text("AppleMT").tag(TranslationBackend.apple)
+                Text("LLMMT").tag(TranslationBackend.llm)
+            }
+            .pickerStyle(.menu)
+            .disabled(!appState.llm.available || appState.llm.phase == .removing)
+            if !appState.llm.available {
+                Text("LLMMT 适用于搭载 Apple 芯片的 Mac。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if appState.llm.selected == .llm {
+                LabeledContent("当前服务引擎", value: appState.llm.actual.rawValue)
             }
         }
     }

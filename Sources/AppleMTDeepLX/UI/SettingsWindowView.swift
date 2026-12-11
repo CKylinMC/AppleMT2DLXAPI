@@ -35,12 +35,18 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
 /// 设置窗口主视图：左侧边栏分页，侧栏底部显示纯文本版本号。
 struct SettingsWindowView: View {
+    @Environment(AppState.self) private var appState
     @State private var selection: SettingsPage? = .service
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
+    private var pages: [SettingsPage] {
+        if appState.llm.selected == .apple { return SettingsPage.allCases }
+        return SettingsPage.allCases.filter { $0 != .language && $0 != .autoLang }
+    }
+
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            List(SettingsPage.allCases, selection: $selection) { page in
+            List(pages, selection: $selection) { page in
                 pageLabel(page)
                     .tag(page)
             }
@@ -51,6 +57,9 @@ struct SettingsWindowView: View {
             }
         } detail: {
             SettingsView(page: selection ?? .service)
+        }
+        .onChange(of: pages) {
+            if let selection, !pages.contains(selection) { self.selection = .translation }
         }
         .toolbar {
             ToolbarItem(placement: .navigation) {
