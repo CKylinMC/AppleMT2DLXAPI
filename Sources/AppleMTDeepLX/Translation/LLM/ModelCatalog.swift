@@ -64,13 +64,67 @@ enum ModelHub {
     }
 
     private static let hub = URL(string: "https://huggingface.co")!
-    private static let session = URLSession(configuration: .ephemeral)
-    private static func data(_ url: URL) async throws -> Data {
-        let (data, response) = try await session.data(from: url)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    enum Metadata: String, Sendable {
+        case search = "搜索结果"
+        case repository = "仓库文件清单"
+        case config = "config.json"
+        case tokenizer = "tokenizer_config.json"
+        case index = "model.safetensors.index.json"
+        case card = "README.md"
+
+        var limit: Int {
+            switch self {
+            case .search: 2 * 1024 * 1024
+            case .repository, .tokenizer: 4 * 1024 * 1024
+            case .config: 1024 * 1024
+            case .index: 8 * 1024 * 1024
+            case .card: 32 * 1024
+            }
+        }
+
+        func checkSize(_ bytes: Int64?) throws {
+            if self != .card, let bytes, bytes > limit { throw MetadataTooLarge(resource: self) }
+        }
+    }
+
+    struct MetadataTooLarge: LocalizedError {
+        let resource: Metadata
+        var errorDescription: String? {
+            "\(resource.rawValue) 超过 \(resource.limit / (1024 * 1024)) MiB 读取上限。"
+        }
+    }
+
+    static func data(_ url: URL, resource: Metadata, session: URLSession = session) async throws -> Data {
+        try Task.checkCancellation()
+        let limit = resource.limit
+        var request = URLRequest(url: url)
+        if resource == .card { request.setValue("bytes=0-\(limit - 1)", forHTTPHeaderField: "Range") }
+        let (bytes, response) = try await session.bytes(for: request)
+        defer { bytes.task.cancel() }
+        let status = (response as? HTTPURLResponse)?.statusCode
+        guard status == 200 || (resource == .card && status == 206) else {
             throw Problem("无法读取公开模型或文件：\(url.lastPathComponent)")
         }
-        return data
+        try resource.checkSize(response.expectedContentLength)
+        // 响应可能分块、压缩或忽略 Range，以实际收到的解码字节为准。
+        return try await withTaskCancellationHandler {
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < limit else { throw MetadataTooLarge(resource: resource) }
+                data.append(byte)
+                if resource == .card && data.count == limit { break }
+            }
+            try Task.checkCancellation()
+            return data
+        } onCancel: {
+            bytes.task.cancel()
+        }
     }
 
     static func search(_ filter: Filter) async throws -> [String] {
@@ -87,7 +141,7 @@ enum ModelHub {
             query.append(.init(name: "direction", value: "-1"))
         }
         struct Item: Decodable { let id: String }
-        let result = try await data(hub.appending(path: "api/models").appending(queryItems: query))
+        let result = try await data(hub.appending(path: "api/models").appending(queryItems: query), resource: .search)
         return try JSONDecoder().decode([Item].self, from: result).map(\.id).filter(filter.accepts)
     }
 
@@ -111,7 +165,7 @@ enum ModelHub {
         if id == LocalModel.builtin.id { return .builtin }
         guard validID(id) else { throw Problem("请输入组织名/模型名。") }
         let url = hub.appending(path: "api/models/\(id)").appending(queryItems: [.init(name: "blobs", value: "true")])
-        let info = try JSONDecoder().decode(Info.self, from: await data(url))
+        let info = try JSONDecoder().decode(Info.self, from: await data(url, resource: .repository))
         guard info.gated != true, info.tags.contains("mlx"),
               info.sha.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil,
               ["translation", "text-generation", nil].contains(info.pipeline_tag) else {
@@ -122,20 +176,23 @@ enum ModelHub {
         guard files.isSuperset(of: ["config.json", "tokenizer.json", "tokenizer_config.json"]) else {
             throw Problem("缺少模型配置或分词器。")
         }
-        let config = try await data(base.appending(path: "config.json"))
+        for resource in [Metadata.config, .tokenizer, .index] {
+            try resource.checkSize(info.siblings.first { $0.rfilename == resource.rawValue }?.size)
+        }
+        let config = try await data(base.appending(path: Metadata.config.rawValue), resource: .config)
         let parsed = try JSONDecoder().decode(Info.Config.self, from: config)
         guard let type = parsed.model_type, try await supports(config) else {
             throw Problem("当前 MLX 运行时未支持此架构：\(parsed.model_type ?? "未知")")
         }
         if !files.contains("chat_template.jinja") {
-            let tokenizer = try await data(base.appending(path: "tokenizer_config.json"))
+            let tokenizer = try await data(base.appending(path: Metadata.tokenizer.rawValue), resource: .tokenizer)
             guard let object = try JSONSerialization.jsonObject(with: tokenizer) as? [String: Any],
                   object["chat_template"] != nil else { throw Problem("缺少对话模板。") }
         }
         var weights: Set<String> = ["model.safetensors"]
         if files.contains("model.safetensors.index.json") {
             struct Index: Decodable { let weight_map: [String: String] }
-            let index = try await data(base.appending(path: "model.safetensors.index.json"))
+            let index = try await data(base.appending(path: Metadata.index.rawValue), resource: .index)
             weights = Set(try JSONDecoder().decode(Index.self, from: index).weight_map.values)
         }
         guard !weights.isEmpty, weights.isSubset(of: files),
@@ -157,8 +214,8 @@ enum ModelHub {
     }
 
     static func card(_ model: LocalModel) async throws -> String {
-        let content = try await data(model.source.appending(path: "resolve/\(model.revision)/README.md"))
-        var text = String(decoding: content.prefix(32_768), as: UTF8.self)
+        let content = try await data(model.source.appending(path: "resolve/\(model.revision)/README.md"), resource: .card)
+        var text = String(decoding: content, as: UTF8.self)
         if text.hasPrefix("---"), let end = text.range(of: "\n---") { text.removeSubrange(..<end.upperBound) }
         // 摘要保留介绍段落；长表格和示例代码可从模型卡查看。
         var paragraphs = [String]()

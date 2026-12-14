@@ -263,6 +263,9 @@ struct ModelBrowser: View {
                     try Task.checkCancellation()
                     rejected[id] = error.localizedDescription
                     if direct { selection = id }
+                    if error is ModelHub.MetadataTooLarge, criteria.compatible, !direct {
+                        problem = "已跳过 \(id)：\(error.localizedDescription)"
+                    }
                     if error is URLError { problem = "网络不可用。仍可管理已下载模型。"; break }
                 }
             }

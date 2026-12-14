@@ -956,6 +956,38 @@ struct LLMMTTests {
         #expect(mixed.restore("⟦1⟧ 和 ⟦0⟧ 支付 ⟦3⟧、⟦2⟧") == nil)
     }
 
+    @Test func legacyWhitespaceRegexLoadsWithOtherRules() async throws {
+        let suite = "legacy.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let json = """
+        {"globalEnabled":true,"globalPrompt":"legacy global","conditionsEnabled":true,
+         "conditions":[{"id":"\(UUID())","enabled":true,"name":"空格","pattern":"  ","prompt":"two spaces","languages":{}}],
+         "glossaryEnabled":true,"glossary":[{"id":"\(UUID())","enabled":true,"expression":"agent",
+         "translation":"智能体","isRegex":false,"caseSensitive":false,"languages":{}}]}
+        """
+        defaults.set(Data(json.utf8), forKey: "translation.llm.rules.v1")
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        let llm = LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                                makeQueue: { _ in LLMQueue(stats: stats) { request, _ in try await fake.translate(request) } })
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        #expect(llm.ruleLoadIssue == nil)
+        let compiled = try llm.rules.compiled()
+        let input = try #require(try segment("One  agent"))
+        let prompt = try LLMPipeline.buildPrompt(input, source: "EN", target: #require(LLMLanguage(code: "ZH")),
+                                                 neighbor: nil, rules: compiled)
+        #expect(prompt.text.contains("two spaces"))
+        #expect(prompt.text.contains("legacy global"))
+        #expect(prompt.text.contains("智能体"))
+        var rule = try #require(llm.rules.conditions.first)
+        rule.isRegex = true
+        #expect(try LLMRules.compile(rule).regex.pattern == "  ")
+        rule.isRegex = false
+        #expect(throws: LLMRules.Issue.blank) { try LLMRules.compile(rule) }
+    }
+
     @Test func previousRulesDecodeAndStylesPersist() throws {
         let original = LLMRules(glossary: [.init(expression: "A", translation: "B")],
                                 conditions: [.init(name: "old", pattern: "(?i)hello", prompt: "world")])
@@ -1191,6 +1223,68 @@ struct LLMMTTests {
             #expect(llm.cache.count == 0)
             #expect(await post(router, #"{"text":"Hi","target_lang":"EN"}"#, authenticated: false).status == 200)
         }
+    }
+
+    @Test(arguments: [0, 1])
+    func recheckRetainsPriorVerificationOnlyWhenWaiting(queueLimit: Int) async throws {
+        let suite = "self-test-queue.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let other = LocalModel(id: "fixture/unverified", revision: "other", assets: [], architecture: "qwen2")
+        defaults.set(try JSONEncoder().encode([other]), forKey: "translation.llm.models")
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        func controller() -> LLMController {
+            LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                          makeQueue: { _ in
+                              LLMQueue(stats: stats, queueLimit: queueLimit) { request, _ in try await fake.translate(request) }
+                          }, selfTestTimeout: .milliseconds(250))
+        }
+        let llm = controller()
+        let store = SettingsStore(defaults: defaults)
+        try store.update { $0.chatEnabled = true }
+        let handler = DeepLXHandler(store: store, llm: llm) { texts, _, _ in
+            texts.map { TranslationResult(text: "Apple:\($0)", detectedSourceCode: "EN") }
+        }
+        let router = Router(handler: handler, authGuard: AuthGuard())
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        let verified = llm.current
+        await fake.setGenerating(true)
+        let busy = Task { await post(router, #"{"text":"Busy","target_lang":"ZH"}"#) }
+        defer { busy.cancel() }
+        try await eventually { await fake.prompts.count == 1 }
+
+        llm.use(other)
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple && !llm.current.verified)
+        #expect(try decode(await post(router, #"{"text":"Check","target_lang":"ZH"}"#))["data"] as? String == "Apple:Check")
+        llm.use(verified)
+        try await eventually { !llm.busy }
+        #expect(await fake.selfTests == 1)
+        #expect(llm.actual == .llm && controller().current == verified)
+        guard case .failed(let message) = llm.phase else { Issue.record("Expected a retry option"); return }
+        #expect(message.contains("重试"))
+        let list = HTTPRequest(method: "GET", path: "/v1/models", query: [:], headers: [:], body: Data())
+        let models = try #require(try decode(await router.handle(list))["data"] as? [[String: Any]])
+        #expect(models.compactMap { $0["id"] as? String } == verified.apiIDs)
+        await fake.setGenerating(false)
+        #expect(await busy.value.status == 200)
+        let chat = #"{"model":"\#(verified.id)","messages":[{"role":"user","content":"Hi"}]}"#
+        #expect(await post(router, chat, path: "/v1/chat/completions").status == 200)
+        #expect(try decode(await post(router, #"{"text":"Check","target_lang":"ZH"}"#))["data"] as? String == "译：Check")
+        llm.resume()
+        try await eventually { llm.phase == .ready }
+        #expect(await fake.selfTests == 2)
+
+        // 自检已得到执行槽，生成阶段耗尽总时限应撤销旧验证。
+        await fake.setTesting(true)
+        llm.use(verified)
+        try await eventually { !llm.busy }
+        #expect(await fake.selfTests == 3)
+        #expect(llm.actual == .apple && llm.exposed.isEmpty)
+        #expect(!controller().current.verified && !llm.current.translates)
+        #expect(await post(router, chat, path: "/v1/chat/completions").status == 503)
     }
 
     @Test func installedModelRecheckUpdatesBothCapabilitiesAndPersistsFailure() async throws {

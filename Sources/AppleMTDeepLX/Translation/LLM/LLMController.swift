@@ -93,6 +93,7 @@ final class LLMController {
         FileManager.default.fileExists(atPath: model.store(in: modelStore).staging.path)
     }
     @ObservationIgnored private let makeQueue: @Sendable (URL) -> LLMQueue
+    private let selfTestTimeout: Duration
     @ObservationIgnored private let languages: @Sendable () -> [String]
     @ObservationIgnored private var compiled = LLMRules.Compiled(terms: [], global: "", conditions: [])
     @ObservationIgnored private var rulesLoaded = false
@@ -107,6 +108,7 @@ final class LLMController {
     init(
         stats: ServerStats, defaults: UserDefaults = .standard, modelStore: LLMModelStore = .init(),
         prepare: Prepare? = nil, makeQueue: (@Sendable (URL) -> LLMQueue)? = nil,
+        selfTestTimeout: Duration = .seconds(60),
         languages: @escaping @Sendable () -> [String] = { Locale.preferredLanguages }
     ) {
         #if arch(arm64)
@@ -116,6 +118,7 @@ final class LLMController {
         #endif
         self.defaults = defaults
         self.modelStore = modelStore
+        self.selfTestTimeout = selfTestTimeout
         self.languages = languages
         passExplicitSource = defaults.bool(forKey: Self.explicitSourceKey)
         let wait = defaults.integer(forKey: Self.queueTimeoutKey)
@@ -380,8 +383,18 @@ final class LLMController {
                     } catch {
                         // 只撤销本次实际复检的已安装模型。取消或暂存文件失败均保留旧记录。
                         guard preparingID == id, !Task.isCancelled else { return }
-                        if case TranslationEngineError.queueFull = error { throw error }
-                        if case TranslationEngineError.queueFlushed = error { throw error }
+                        switch error {
+                        case TranslationEngineError.queueTimeout, TranslationEngineError.queueFull:
+                            let reuse = model.id == defaultID && model.verified && model.translates && isInstalled(model)
+                            if reuse {
+                                queuePassedSelfTest = true
+                                actual = .llm
+                            }
+                            let reason = reuse ? "已沿用上次验证结果。" : "暂由 AppleMT 提供翻译。"
+                            throw ModelHub.Problem("队列繁忙，模型自检尚未执行。\(reason)可稍后重试。")
+                        case TranslationEngineError.queueFlushed: throw error
+                        default: break
+                        }
                         checked.verified = false
                         checked.translates = false
                         persist(checked)
@@ -413,7 +426,7 @@ final class LLMController {
     }
 
     private func test(_ model: LocalModel, path: URL, session: LLMQueue) async throws -> Bool {
-        let result = try await session.submit(timing: .total(.seconds(60)), counted: false) { execution in
+        let result = try await session.submit(timing: .total(selfTestTimeout), counted: false) { execution in
             let prompt = model.generic ? "Translate into Simplified Chinese. Output only the translation:\n\nGood morning."
                 : LLMPipeline.instruction(for: LLMLanguage(code: "ZH")!) + "\n\nGood morning."
             let reply = try await session.generate(.init(prompt: prompt, maxTokens: 64, greedy: true, directory: path), execution)

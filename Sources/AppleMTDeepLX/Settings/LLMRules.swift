@@ -146,12 +146,16 @@ struct LLMRules: Codable, Equatable, Sendable {
     static func compile(_ rule: ConditionRule) throws -> Compiled.Condition {
         try validateField(rule.name)
         try validateField(rule.prompt)
-        try validateField(rule.pattern)
         let sensitive = rule.caseSensitive ?? true
-        let regex = try rule.isRegex == false
-            ? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: rule.pattern),
-                                  options: sensitive ? [] : [.caseInsensitive])
-            : boundedRegex(rule.pattern, caseSensitive: sensitive)
+        let regex: NSRegularExpression
+        if rule.isRegex == false {
+            try validateField(rule.pattern)
+            regex = try NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: rule.pattern),
+                                            options: sensitive ? [] : [.caseInsensitive])
+        } else {
+            // 2.0 的条件都是正则，连续空格等有实际匹配意义，沿用正则语法校验。
+            regex = try boundedRegex(rule.pattern, caseSensitive: sensitive)
+        }
         return Compiled.Condition(rule: rule, regex: regex)
     }
 
