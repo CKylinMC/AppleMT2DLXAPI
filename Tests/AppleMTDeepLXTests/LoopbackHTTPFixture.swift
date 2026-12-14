@@ -9,7 +9,8 @@ final class LoopbackHTTPServer: Sendable {
 
     var port: UInt16? { readyPort.withLock { $0 } }
 
-    init(router: Router) throws {
+    init(router: Router, streamWriteTimeout: TimeInterval = 30,
+         blockWrite: (@Sendable (Data) -> Bool)? = nil) throws {
         let parameters = NWParameters.tcp
         parameters.acceptLocalOnly = true
         listener = try NWListener(using: parameters, on: .any)
@@ -20,7 +21,15 @@ final class LoopbackHTTPServer: Sendable {
         }
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
-            let http = HTTPConnection(connection: connection, router: router) { [weak self] closed in
+            // 模拟指定写入迟迟没有 contentProcessed 回调，其余流量仍走真实 TCP。
+            var send: HTTPConnection.Send?
+            if let blockWrite {
+                send = { data, completion in
+                    if !blockWrite(data) { connection.send(content: data, completion: completion) }
+                }
+            }
+            let http = HTTPConnection(connection: connection, router: router,
+                                      streamWriteTimeout: streamWriteTimeout, send: send) { [weak self] closed in
                 self?.openConnections.withLock { $0.removeAll { $0 === closed } }
             }
             openConnections.withLock { $0.append(http) }
@@ -123,6 +132,20 @@ final class LoopbackHTTPClient: Sendable {
                 reply.resume(with: Result { try self.readResponse() })
             }
         }
+    }
+
+    func readUntilClose() async throws -> String {
+        let fd = try descriptor()
+        return try await Task.detached {
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = Darwin.recv(fd, &buffer, buffer.count, 0)
+                guard count >= 0 else { throw Self.socketError() }
+                if count == 0 { return String(decoding: data, as: UTF8.self) }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+        }.value
     }
 
     private func readResponse() throws -> HTTPResponse? {

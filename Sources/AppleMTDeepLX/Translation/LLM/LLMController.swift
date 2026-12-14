@@ -323,12 +323,19 @@ final class LLMController {
     }
 
     private func startPreparation(_ item: LocalModel? = nil, download: Bool = false) {
-        let model = item ?? current
+        var model = item ?? current
         let store = model.store(in: modelStore)
         let prior = preparation
         stopPreparing()
         defaults.removeObject(forKey: Self.pauseKey)
         downloading = download
+        let previous = download ? models.first { $0.id == model.id && isInstalled($0) } : nil
+        if download && previous == nil {
+            // 暂存目录按 revision 定位。删除后重下须先更新清单；仍有安装时保留旧记录至替换成功。
+            model.verified = false
+            model.translates = false
+            persist(model)
+        }
         operation = model
         if !download {
             queuePassedSelfTest = false
@@ -362,7 +369,6 @@ final class LLMController {
                 queue = session
                 var checked = model
                 if download {
-                    if !models.contains(where: { $0.id == model.id }) { persist(model) }
                     try await store.stage(progress: progress)
                     try Task.checkCancellation()
                     phase = .testing
@@ -370,7 +376,7 @@ final class LLMController {
                     await block(model)
                     checked.translates = try await test(model, path: store.staging, session: session)
                     // 重新下载不得以降级的能力覆盖可用翻译模型。
-                    if !checked.translates && (model.translates || model.id == defaultID) {
+                    if !checked.translates && (previous?.translates == true || model.id == defaultID) {
                         throw ModelHub.Problem("未通过翻译自检，已保留原模型。")
                     }
                     try store.install()

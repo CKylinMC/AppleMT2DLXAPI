@@ -1111,9 +1111,37 @@ struct LLMMTTests {
         #expect(cache.bytes == 0)
     }
 
-    private func streamRequest(_ text: String) throws -> HTTPRequest {
+    @Test func cacheBatchEvictionPreservesRecencyAndAccounting() async throws {
+        let unit = 322 // 固定开销 320 + 1 字节原文 + 1 字节译文
+        let cache = LLMCache(capacity: 8 * unit)
+        func read(_ id: UInt8, units: Int = 1) async throws -> Bool {
+            let key = LLMCache.Key(generation: cache.generation, model: "demo", source: nil, target: "ZH", texts: [Data([id])])
+            let hits = cache.hits
+            _ = try await cache.resolve(key, timing: .total(.seconds(1))) {
+                let text = String(repeating: "a", count: 1 + (units - 1) * unit)
+                return LLMTranslation(results: [.init(text: text, detectedSourceCode: "EN")])
+            }
+            return cache.hits > hits
+        }
+        for id in UInt8(0)..<8 { #expect(try await !read(id)) }
+        for id in [UInt8(0), 3, 3] { #expect(try await read(id)) }
+        #expect(try await !read(8, units: 5)) // 淘汰 1、2、4、5、6
+        #expect(cache.count == 4 && cache.bytes == cache.capacity)
+        for id in [UInt8(7), 0, 3, 8] { #expect(try await read(id)) }
+        #expect(try await !read(1))
+        #expect(try await !read(9, units: 8))
+        #expect(cache.count == 1 && cache.bytes == cache.capacity)
+        #expect(try await !read(10, units: 9))
+        #expect(try await read(9))
+        cache.clear()
+        #expect(cache.count == 0 && cache.bytes == 0 && cache.hits == 0 && cache.requests == 0)
+        #expect(try await !read(9))
+        #expect(cache.count == 1 && cache.bytes == unit)
+    }
+
+    private func streamRequest(_ text: String, translate: Bool = true) throws -> HTTPRequest {
         let body = try JSONSerialization.data(withJSONObject: [
-            "model": LocalModel.builtin.id + ":translate", "stream": true,
+            "model": LocalModel.builtin.id + (translate ? ":translate" : ""), "stream": true,
             "stream_options": ["include_usage": true], "target_lang": "ZH",
             "messages": [["role": "user", "content": text]]
         ])
@@ -1191,6 +1219,44 @@ struct LLMMTTests {
             try client.reset()
             try await eventually { await fake.cancelledCalls == 1 }
             try await eventually { await stats.snapshot().running == 0 }
+        }
+    }
+
+    @Test(arguments: ["content", "done", "zero", "none"])
+    func loopbackStreamWriteDeadlineAndKeepAlive(block: String) async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router, streamWriteTimeout: 0.1) { data in
+                switch block {
+                case "content": data.range(of: Data("chat.completion.chunk".utf8)) != nil
+                case "done": data.range(of: Data("data: [DONE]".utf8)) != nil
+                case "zero": data == Data("0\r\n\r\n".utf8)
+                default: false
+                }
+            }
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let client = try LoopbackHTTPClient(port: #require(server.port))
+            let request = try streamRequest("\nHello")
+            if block == "none" { await fake.setGenerating(true) }
+            try client.post(String(decoding: request.body, as: UTF8.self), path: request.path)
+            if block == "none" {
+                // 生成间隔大于写入时限：上一次写入完成后应已取消计时器。
+                try await eventually { await fake.prompts.count == 1 }
+                try await Task.sleep(for: .milliseconds(200))
+                await fake.setGenerating(false)
+                try client.post(#"{"text":"Next","target_lang":"ZH"}"#, close: true)
+            }
+            let wire = try await client.readUntilClose()
+            #expect(!wire.contains("408 Request Timeout"))
+            #expect(wire.contains("chat.completion.chunk") == (block != "content"))
+            #expect(wire.contains("data: [DONE]") == (block == "none" || block == "zero"))
+            #expect(wire.contains("total_tokens") == wire.contains("data: [DONE]"))
+            #expect(wire.contains("\r\n0\r\n\r\nHTTP/1.1 200") == (block == "none"))
+            try await eventually { await stats.snapshot().running == 0 }
+            #expect(await post(router, #"{"text":"Another","target_lang":"ZH"}"#).status == 200)
         }
     }
 
@@ -1351,65 +1417,157 @@ struct LLMMTTests {
     }
 
     #if arch(arm64)
-    @Test func manualDownloadActivationReplacementAndNamedModel() async throws {
+    private func stage(_ store: LLMModelStore, _ text: String) throws {
+        try FileManager.default.createDirectory(at: store.staging, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: store.staging.appending(path: "model.safetensors"))
+    }
+
+    private func withModelFiles(
+        _ test: @MainActor (LLMModelStore, UserDefaults, FakeWorker, @MainActor () -> LLMController) async throws -> Void
+    ) async throws {
         let suite = "models.\(UUID())"
         let root = URL.temporaryDirectory.appending(path: suite)
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
         let assets: [LLMModelStore.Asset] = [.init(name: "model.safetensors", bytes: 3, sha256: nil)]
         let store = LLMModelStore(root: root, assets: assets)
-        let other = LocalModel(id: "fixture/second", revision: "other-version", assets: assets, architecture: "qwen2")
-        let stats = ServerStats()
         let fake = FakeWorker()
-        let llm = LLMController(stats: stats, defaults: defaults, modelStore: store, makeQueue: { _ in
-            LLMQueue(stats: stats) { request, _ in try await fake.translate(request) }
-        })
-        let settings = SettingsStore(defaults: defaults)
-        try settings.update { $0.chatEnabled = true }
-        let handler = DeepLXHandler(store: settings, llm: llm) { _,_,_ in [] }
-        let router = Router(handler: handler, authGuard: AuthGuard())
-        llm.select(.llm)
-        #expect(llm.phase == .removed && llm.actual == .apple)
-        #expect(!FileManager.default.fileExists(atPath: store.staging.path))
-        func stage(_ store: LLMModelStore, _ text: String) throws {
-            try FileManager.default.createDirectory(at: store.staging, withIntermediateDirectories: true)
-            try Data(text.utf8).write(to: store.staging.appending(path: "model.safetensors"))
+        try await test(store, defaults, fake) {
+            let stats = ServerStats()
+            return LLMController(stats: stats, defaults: defaults, modelStore: store, makeQueue: { _ in
+                LLMQueue(stats: stats) { request, _ in try await fake.translate(request) }
+            })
         }
-        try stage(store, "abc")
-        llm.download(.builtin)
-        try await eventually { llm.actual == .llm }
-        try stage(other.store(in: store), "def")
-        llm.download(other)
-        try await eventually { !llm.busy }
-        #expect(llm.exposed.count == 2)
-        let body = #"{"model":"fixture/second","messages":[{"role":"user","content":"Hi"}]}"#
-        #expect(await post(router, body, path: "/v1/chat/completions").status == 200)
-        #expect(await fake.directories.last == other.store(in: store).installed)
-        #expect(llm.defaultID == LocalModel.builtin.id)
-        llm.use(other)
-        try await eventually { llm.actual == .llm }
-        #expect(llm.current.id == other.id)
-        llm.use(.builtin)
-        try await eventually { llm.actual == .llm }
-        try stage(store, "bad")
-        await fake.setFailing(true)
-        llm.download(llm.current)
-        try await eventually { !llm.busy }
-        #expect(llm.actual == .llm)
-        #expect(llm.exposed.contains(llm.current) && llm.current.translates)
-        #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("abc".utf8))
-        await fake.setFailing(false)
-        try stage(store, "new")
-        llm.download(llm.current)
-        try await eventually { !llm.busy }
-        #expect(llm.phase == .ready)
-        #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("new".utf8))
-        llm.deleteModel(other)
-        try await eventually { !llm.busy }
-        #expect(llm.installed.count == 1)
-        llm.deleteModel()
-        try await eventually { llm.phase == .removed }
-        #expect(llm.actual == .apple)
+    }
+
+    @Test(arguments: [true, false])
+    func stalledEndFrameAllowsReplacementAndDeletion(translate: Bool) async throws {
+        try await withModelFiles { store, defaults, _, controller in
+            let llm = controller()
+            let settings = SettingsStore(defaults: defaults)
+            try settings.update { $0.chatEnabled = true }
+            let handler = DeepLXHandler(store: settings, llm: llm) { _, _, _ in [] }
+            let router = Router(handler: handler, authGuard: AuthGuard())
+            llm.select(.llm)
+            try stage(store, "old")
+            llm.download(.builtin)
+            try await eventually { llm.actual == .llm }
+            let request = try streamRequest("Hello", translate: translate)
+            let end = PausedStream()
+            let task = Task {
+                await router.handle(request, stream: { data in
+                    if data.range(of: Data("data: [DONE]".utf8)) != nil { try await end.write(data) }
+                })
+            }
+            defer { task.cancel() }
+            try await eventually { end.active == 1 }
+            try stage(store, "new")
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("new".utf8))
+            #expect(await router.handle(request).status == 200)
+            llm.deleteModel()
+            try await eventually { llm.phase == .removed }
+            #expect(!store.isInstalled && end.active == 1)
+            end.paused = false
+            #expect(await task.value.status == 200)
+        }
+    }
+
+    @Test func deletedModelResumesNewRevisionAfterRestart() async throws {
+        try await withModelFiles { store, _, fake, controller in
+            let id = "fixture/versioned"
+            let a = LocalModel(id: id, revision: "A", assets: [.init(name: "model.safetensors", bytes: 3, sha256: nil)],
+                               architecture: "qwen2")
+            let b = LocalModel(id: id, revision: "B", assets: [.init(name: "model.safetensors", bytes: 6, sha256: nil)],
+                               architecture: "qwen3")
+            let llm = controller()
+            llm.select(.llm)
+            try stage(a.store(in: store), "old")
+            llm.download(a)
+            try await eventually { !llm.busy }
+            let installed = try #require(llm.exposed.first { $0.id == id })
+            try stage(b.store(in: store), "failed")
+            await fake.setFailing(true)
+            llm.download(b)
+            try await eventually { !llm.busy }
+            #expect(controller().exposed == [installed])
+            #expect(llm.hasPartial(b))
+            await fake.setFailing(false)
+            llm.deleteModel(installed)
+            try await eventually { !llm.busy }
+            #expect(llm.installed.isEmpty)
+
+            // 用本地片段模拟暂停与续传，全程不连接外部仓库。
+            try stage(b.store(in: store), "new")
+            llm.download(b)
+            llm.pause()
+            let restored = controller()
+            restored.restoreSelection()
+            let pending = try #require(restored.models.first { $0.id == id })
+            try #require(pending == b && restored.hasPartial(pending))
+            #expect(restored.exposed.isEmpty)
+            let file = pending.store(in: store).staging.appending(path: "model.safetensors")
+            let handle = try FileHandle(forWritingTo: file)
+            #expect(try handle.seekToEnd() == 3)
+            try handle.write(contentsOf: Data("est".utf8))
+            try handle.close()
+            restored.download(pending)
+            try await eventually { !restored.busy }
+            #expect(restored.exposed.first?.revision == "B")
+            #expect(!restored.hasPartial(b))
+            #expect(try Data(contentsOf: restored.directory(b).appending(path: "model.safetensors")) == Data("newest".utf8))
+        }
+    }
+
+    @Test func manualDownloadActivationReplacementAndNamedModel() async throws {
+        try await withModelFiles { store, defaults, fake, controller in
+            let llm = controller()
+            let other = LocalModel(id: "fixture/second", revision: "other-version",
+                                   assets: [.init(name: "model.safetensors", bytes: 3, sha256: nil)], architecture: "qwen2")
+            let settings = SettingsStore(defaults: defaults)
+            try settings.update { $0.chatEnabled = true }
+            let handler = DeepLXHandler(store: settings, llm: llm) { _,_,_ in [] }
+            let router = Router(handler: handler, authGuard: AuthGuard())
+            llm.select(.llm)
+            #expect(llm.phase == .removed && llm.actual == .apple)
+            #expect(!FileManager.default.fileExists(atPath: store.staging.path))
+            try stage(store, "abc")
+            llm.download(.builtin)
+            try await eventually { llm.actual == .llm }
+            try stage(other.store(in: store), "def")
+            llm.download(other)
+            try await eventually { !llm.busy }
+            #expect(llm.exposed.count == 2)
+            let body = #"{"model":"fixture/second","messages":[{"role":"user","content":"Hi"}]}"#
+            #expect(await post(router, body, path: "/v1/chat/completions").status == 200)
+            #expect(await fake.directories.last == other.store(in: store).installed)
+            #expect(llm.defaultID == LocalModel.builtin.id)
+            llm.use(other)
+            try await eventually { llm.actual == .llm }
+            #expect(llm.current.id == other.id)
+            llm.use(.builtin)
+            try await eventually { llm.actual == .llm }
+            try stage(store, "bad")
+            await fake.setFailing(true)
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(llm.actual == .llm)
+            #expect(llm.exposed.contains(llm.current) && llm.current.translates)
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("abc".utf8))
+            await fake.setFailing(false)
+            try stage(store, "new")
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(llm.phase == .ready)
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("new".utf8))
+            llm.deleteModel(other)
+            try await eventually { !llm.busy }
+            #expect(llm.installed.count == 1)
+            llm.deleteModel()
+            try await eventually { llm.phase == .removed }
+            #expect(llm.actual == .apple)
+        }
     }
     #endif
 

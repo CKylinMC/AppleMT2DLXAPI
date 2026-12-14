@@ -124,30 +124,37 @@ extension DeepLXHandler {
             return await llm.models.contains(where: { $0.id == dto.model || $0.id + ":translate" == dto.model })
                 ? failure(503, "Model is not ready") : failure(404, "Model not found")
         }
-        guard var context = await llm.acquire(model: model) else { return failure(503, "Model is not ready") }
-        defer { Task { @MainActor in llm.release(model.id) } }
         let response = ChatStream(model: dto.model, sink: sink)
         let streaming = dto.stream == true
         let delta: TextSink? = streaming ? response.send : nil
         do {
-            let result: LLMTranslation
-            if dto.model.hasSuffix(":translate") {
-                guard let text = dto.messages.last(where: { $0.role == "user" })?.content, !text.isEmpty else {
-                    return failure(400, "Missing translation text")
-                }
-                context.rules.extra = dto.messages.filter { ["system", "developer"].contains($0.role) }
-                    .map(\.content).joined(separator: "\n")
-                result = try await runLLM(texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang,
-                                          context: context, includeDiagnostics: false, monitor: monitor,
-                                          allowCache: false, onPiece: delta).0
-            } else {
-                try await monitor?()
-                result = try await rawChat(dto, context: context, delta: delta)
+            guard let result = try await generateChat(dto, llm: llm, model: model, delta: delta, monitor: monitor) else {
+                return failure(503, "Model is not ready")
             }
             return try await response.response(result, stream: streaming, includeUsage: dto.stream_options?.include_usage == true)
         } catch let error as InvalidRequest { return failure(400, error.message) }
         catch let error as TranslationEngineError { return failure(error.httpStatus, error.userMessage) }
         catch { return failure(503, "Generation failed") }
+    }
+
+    /// 租约只覆盖推理和正文增量。发送结束帧前先让出模型，避免慢客户端阻塞删除或替换。
+    @MainActor
+    private func generateChat(_ dto: ChatRequest, llm: LLMController, model: LocalModel, delta: TextSink?,
+                              monitor: Router.StartDisconnectMonitoring?) async throws -> LLMTranslation? {
+        guard var context = llm.acquire(model: model) else { return nil }
+        defer { llm.release(model.id) }
+        if dto.model.hasSuffix(":translate") {
+            guard let text = dto.messages.last(where: { $0.role == "user" })?.content, !text.isEmpty else {
+                throw InvalidRequest(message: "Missing translation text")
+            }
+            context.rules.extra = dto.messages.filter { ["system", "developer"].contains($0.role) }
+                .map(\.content).joined(separator: "\n")
+            return try await runLLM(texts: [text], sourceLang: dto.source_lang, targetLang: dto.target_lang,
+                                    context: context, includeDiagnostics: false, monitor: monitor,
+                                    allowCache: false, onPiece: delta).0
+        }
+        try await monitor?()
+        return try await rawChat(dto, context: context, delta: delta)
     }
 
     private func rawChat(_ dto: ChatRequest, context: LLMRequestContext, delta: TextSink?) async throws -> LLMTranslation {
