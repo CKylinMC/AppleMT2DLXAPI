@@ -85,7 +85,7 @@ enum LLMFormat {
                     if start > cursor {
                         result.append(.init(value: text.substring(with: NSRange(location: cursor, length: start - cursor)), kind: .text))
                     }
-                    result.append(.init(value: text.substring(with: NSRange(location: start, length: range.length)), kind: .locked))
+                    result.append(.init(value: text.substring(with: NSRange(location: start, length: range.length)), kind: .term))
                     cursor = start + range.length
                     ranges.removeFirst()
                 }
@@ -113,7 +113,9 @@ enum LLMFormat {
             let order = matches.compactMap { Int(value[$0].dropFirst().dropLast()) }
             guard order.count == protected.count, Set(order) == Set(protected.indices) else { return nil }
 
-            let kinds = protected.map { literal in
+            let kinds = parts.filter(\.locked).map { part -> PlaceholderKind in
+                if part.kind == .term { return .term }
+                let literal = part.value
                 let range = NSRange(literal.startIndex..., in: literal)
                 if LLMFormat.namedPlaceholder.firstMatch(in: literal, range: range) != nil {
                     return PlaceholderKind.named
@@ -124,9 +126,9 @@ enum LLMFormat {
                 }
                 return .structure
             }
-            // 具名和带编号的参数可随译文语序移动；标签、匿名参数等维持原顺序。
-            guard order.filter({ kinds[$0] != .named }) == protected.indices.filter({ kinds[$0] != .named }),
-                  Self.namedRegions(order, kinds: kinds) == Self.namedRegions(Array(protected.indices), kinds: kinds)
+            // 术语、具名和编号参数可在同一结构区域内换序；标签、匿名参数仍按原顺序。
+            guard order.filter({ !kinds[$0].movable }) == protected.indices.filter({ !kinds[$0].movable }),
+                  Self.regions(order, kinds: kinds) == Self.regions(Array(protected.indices), kinds: kinds)
             else { return nil }
             // 模型应生成文字和约定标记；额外的 HTML 标签或模板占位符会改变客户端结构。
             guard LLMFormat.outputStructure.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) == nil
@@ -145,14 +147,17 @@ enum LLMFormat {
             return hasProse || tail.contains(where: { !$0.isWhitespace }) ? result : nil
         }
 
-        private enum PlaceholderKind { case named, positional, structure }
+        private enum PlaceholderKind {
+            case term, named, positional, structure
+            var movable: Bool { self == .term || self == .named }
+        }
 
-        private static func namedRegions(_ order: [Int], kinds: [PlaceholderKind]) -> [Int: Int] {
+        private static func regions(_ order: [Int], kinds: [PlaceholderKind]) -> [Int: Int] {
             var structure = 0
             var regions: [Int: Int] = [:]
             for marker in order {
                 if kinds[marker] == .structure { structure += 1 }
-                if kinds[marker] == .named { regions[marker] = structure }
+                if kinds[marker].movable { regions[marker] = structure }
             }
             return regions
         }
@@ -168,7 +173,7 @@ enum LLMFormat {
     }
 
     fileprivate struct Atom: Sendable {
-        enum Kind: Sendable { case text, locked, opaque }
+        enum Kind: Sendable { case text, term, locked, opaque }
 
         let value: String
         let kind: Kind

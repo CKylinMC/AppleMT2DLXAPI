@@ -19,6 +19,11 @@ final class LLMCache {
         var used: Int
     }
 
+    private struct FlightKey: Hashable {
+        let result: Key
+        let timing: LLMQueue.Timing
+    }
+
     private struct Flight {
         let id: UUID
         let task: Task<Void, Never>
@@ -33,7 +38,7 @@ final class LLMCache {
     let capacity: Int
     private let ttl: Duration
     @ObservationIgnored private var entries = [Key: Entry]()
-    @ObservationIgnored private var pending = [Key: Flight]()
+    @ObservationIgnored private var pending = [FlightKey: Flight]()
     @ObservationIgnored private var expiry: Task<Void, Never>?
 
     init(capacity: Int = 64 * 1024 * 1024, ttl: Duration = .seconds(7200)) {
@@ -52,7 +57,8 @@ final class LLMCache {
         requests = 0
     }
 
-    func resolve(_ key: Key, work: @escaping @Sendable () async throws -> LLMTranslation) async throws -> LLMTranslation {
+    func resolve(_ key: Key, timing: LLMQueue.Timing,
+                 work: @escaping @Sendable () async throws -> LLMTranslation) async throws -> LLMTranslation {
         try Task.checkCancellation()
         guard key.generation == generation else { return try await work() }
         requests += 1
@@ -61,37 +67,43 @@ final class LLMCache {
             hits += 1
             return entry.value
         }
+        let flightKey = FlightKey(result: key, timing: timing)
         let waiter = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
-                if pending[key] != nil {
-                    pending[key]?.waiters[waiter] = reply
+                if pending[flightKey] != nil {
+                    pending[flightKey]?.waiters[waiter] = reply
                     return
                 }
                 let id = UUID()
                 let task = Task {
                     do {
                         let value = try await work()
-                        finish(key, id: id, result: .success(value))
+                        finish(flightKey, id: id, result: .success(value))
                     } catch {
-                        finish(key, id: id, result: .failure(error))
+                        finish(flightKey, id: id, result: .failure(error))
                     }
                 }
-                pending[key] = Flight(id: id, task: task, waiters: [waiter: reply])
+                pending[flightKey] = Flight(id: id, task: task, waiters: [waiter: reply])
             }
         } onCancel: {
             Task { @MainActor in
-                guard let reply = self.pending[key]?.waiters.removeValue(forKey: waiter) else { return }
-                if self.pending[key]?.waiters.isEmpty == true { self.pending.removeValue(forKey: key)?.task.cancel() }
+                guard let reply = self.pending[flightKey]?.waiters.removeValue(forKey: waiter) else { return }
+                if self.pending[flightKey]?.waiters.isEmpty == true {
+                    self.pending.removeValue(forKey: flightKey)?.task.cancel()
+                }
                 reply.resume(throwing: TranslationEngineError.timeout)
             }
         }
     }
 
-    private func finish(_ key: Key, id: UUID, result: Result<LLMTranslation, any Error>) {
-        guard pending[key]?.id == id, let flight = pending.removeValue(forKey: key) else { return }
+    private func finish(_ flightKey: FlightKey, id: UUID, result: Result<LLMTranslation, any Error>) {
+        guard pending[flightKey]?.id == id, let flight = pending.removeValue(forKey: flightKey) else { return }
         for reply in flight.waiters.values { reply.resume(with: result) }
+        let key = flightKey.result
         guard key.generation == generation, case .success(let value) = result else { return }
+        // 不同时限的作业可能先后完成，保留首次成功的结果及到期时间。
+        if let entry = entries[key], entry.expiration > .now { return }
         let size = key.texts.reduce(256) { $0 + $1.count + 64 } + value.results.reduce(0) { $0 + $1.text.utf8.count }
         guard size <= capacity else { return }
         remove(key)

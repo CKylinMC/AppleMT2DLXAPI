@@ -29,6 +29,7 @@ final class HTTPConnection: @unchecked Sendable {
     private var monitoringDisconnect = false
     private var closed = false
     private var streaming = false
+    private var pendingEvent: CheckedContinuation<Void, any Error>?
 
     init(
         connection: NWConnection,
@@ -153,7 +154,8 @@ final class HTTPConnection: @unchecked Sendable {
         phase = .handling
         requestTask = Task { [router, weak self] in
             let response = await router.handle(request, stream: { [weak self] data in
-                self?.queue.async { [weak self] in self?.writeEvent(data, keepAlive: keepAlive) }
+                guard let self else { throw CancellationError() }
+                try await self.writeEvent(data, keepAlive: keepAlive)
             }) { [weak self] in
                 guard let self else { throw TranslationEngineError.timeout }
                 try await self.startDisconnectMonitoring()
@@ -184,30 +186,51 @@ final class HTTPConnection: @unchecked Sendable {
     }
 
     /// 在首个有效增量到达前仍可返回普通 JSON 错误（排队超时、模型加载失败等）。
-    private func writeEvent(_ event: Data, keepAlive: Bool) {
-        guard !closed, phase == .handling, !event.isEmpty else { return }
+    private func writeEvent(_ event: Data, keepAlive: Bool) async throws {
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, any Error>) in
+                queue.async { self.sendEvent(event, keepAlive: keepAlive, written: written) }
+            }
+        } onCancel: {
+            self.close()
+        }
+    }
+
+    private func sendEvent(_ event: Data, keepAlive: Bool, written: CheckedContinuation<Void, any Error>) {
+        guard !closed, phase == .handling else {
+            written.resume(throwing: CancellationError())
+            return
+        }
+        pendingEvent = written
         var data = Data()
         if !streaming {
             streaming = true
             let mode = keepAlive ? "keep-alive" : "close"
             data.append(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: \(mode)\r\n\r\n".utf8))
         }
-        data.append(Data("\(String(event.count, radix: 16))\r\n".utf8))
-        data.append(event)
-        data.append(Data("\r\n".utf8))
+        data.append(Self.chunk(event))
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            if error != nil { self?.teardown() }
+            guard let self else { return }
+            if error != nil { self.teardown(); return }
+            self.pendingEvent?.resume()
+            self.pendingEvent = nil
         })
+    }
+
+    private static func chunk(_ event: Data) -> Data {
+        Data("\(String(event.count, radix: 16))\r\n".utf8) + event + Data("\r\n".utf8)
     }
 
     private func write(response: HTTPResponse, keepAlive: Bool) {
         guard !closed else { return }
+        // 队列可先返回超时。若客户端仍堵在上一帧，直接结束连接并唤醒发送者。
+        guard pendingEvent == nil else { teardown(); return }
         let payload: Data
         if streaming {
-            if response.status != 200 {
-                writeEvent(Data("data: ".utf8) + response.body + Data("\n\ndata: [DONE]\n\n".utf8), keepAlive: keepAlive)
-            }
-            payload = Data("0\r\n\r\n".utf8)
+            let error = response.status == 200 ? Data() :
+                Self.chunk(Data("data: ".utf8) + response.body + Data("\n\ndata: [DONE]\n\n".utf8))
+            payload = error + Data("0\r\n\r\n".utf8)
             streaming = false
         } else {
             payload = response.serialized(keepAlive: keepAlive)
@@ -230,6 +253,8 @@ final class HTTPConnection: @unchecked Sendable {
         closed = true
         watchdog?.cancel()
         watchdog = nil
+        pendingEvent?.resume(throwing: CancellationError())
+        pendingEvent = nil
         requestTask?.cancel()
         requestTask = nil
         connection.stateUpdateHandler = nil

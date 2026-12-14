@@ -113,26 +113,28 @@ enum LLMPipeline {
         for document in documents {
             try checkCancellation()
             var text = ""
+            var buffered = ""
             for piece in document.pieces {
                 try checkCancellation()
+                let local: String
                 switch piece {
                 case .verbatim(let literal):
-                    text += literal
-                    onPiece?(literal)
+                    local = literal
                 case .converted(let converted, let diagnostic):
-                    text += converted
-                    onPiece?(converted)
+                    local = converted
                     if includeDiagnostics { diagnostics.append(diagnostic) }
                 case .translate(let segment, var diagnostic, let neighbor):
                     let locked = segment.protecting(rules.terms, source: diagnostic.source.code, target: target.code)
                     if !locked.hints.isEmpty && !LLMFormat.containsLetter(locked.segment.matchText) {
-                        let value = locked.segment.localOutput
-                        text += value
-                        onPiece?(value)
+                        local = locked.segment.localOutput
                         diagnostic.route = .preserved
                         diagnostic.hints = locked.hints
                         if includeDiagnostics { diagnostics.append(diagnostic) }
-                        continue
+                        break
+                    }
+                    if !buffered.isEmpty {
+                        try await onPiece?(buffered)
+                        buffered = ""
                     }
                     var prompt = try buildPrompt(
                         segment, source: diagnostic.source.code, target: target, neighbor: neighbor, rules: rules, locked: locked,
@@ -169,15 +171,35 @@ enum LLMPipeline {
                         throw TranslationEngineError.engineFailure(message: "LLMMT returned an incomplete or invalid translation")
                     }
                     text += translation
-                    onPiece?(translation)
+                    try await onPiece?(translation)
                     if includeDiagnostics {
                         diagnostic.hints = locked.hints + prompt.hints
                         diagnostic.skippedMatching = prompt.skippedMatching
                         diagnostic.prompt = prompt.text
                         diagnostics.append(diagnostic)
                     }
+                    continue
+                }
+                text += local
+                // 连续换行、代码和纯保护片段按约 8 KiB 合并，正文仍在校验通过后立即发送。
+                if let onPiece {
+                    buffered += local
+                    if buffered.utf8.count >= 8192 {
+                        var remainder = buffered[...]
+                        while remainder.utf8.count >= 8192 {
+                            try checkCancellation()
+                            var end = remainder.utf8.index(remainder.startIndex, offsetBy: 8192)
+                            while String.Index(end, within: remainder) == nil {
+                                remainder.utf8.formIndex(after: &end)
+                            }
+                            try await onPiece(String(remainder[..<end]))
+                            remainder = remainder[end...]
+                        }
+                        buffered = String(remainder)
+                    }
                 }
             }
+            if !buffered.isEmpty { try await onPiece?(buffered) }
             results.append(TranslationResult(text: text, detectedSourceCode: document.sourceCode))
         }
         return LLMTranslation(results: results, diagnostics: diagnostics, inputTokens: inputTokens, outputTokens: outputTokens)

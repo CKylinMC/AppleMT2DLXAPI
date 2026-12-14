@@ -7,7 +7,7 @@ actor LLMQueue {
     typealias Work = @Sendable (Execution) async throws -> LLMTranslation
     typealias Generate = @Sendable (LLMWorkerRequest, Execution) async throws -> LLMWorkerReply
 
-    enum Timing: Sendable {
+    enum Timing: Hashable, Sendable {
         case translation(wait: Duration, execution: Duration)
         case total(Duration) // 模型自检沿用整笔时限
     }

@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 private struct ChatRequest: Decodable {
     struct Options: Decodable { var include_usage: Bool? }
@@ -30,14 +29,14 @@ private func json(_ object: [String: Any]) -> Data {
     (try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])) ?? Data()
 }
 
-final class ChatStream: Sendable {
-    typealias Sink = @Sendable (Data) -> Void
+actor ChatStream {
+    typealias Sink = @Sendable (Data) async throws -> Void
     private let id = "chatcmpl-" + UUID().uuidString
     private let created = Int(Date().timeIntervalSince1970)
     private let model: String
     private let sink: Sink?
-    private struct State { var started = false; var body = Data(); var finished = false }
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private var started = false
+    private var body = Data()
 
     init(model: String, sink: Sink?) {
         self.model = model
@@ -57,22 +56,23 @@ final class ChatStream: Sendable {
         event(envelope([["index": 0, "delta": delta, "finish_reason": finish]], stream: true))
     }
 
-    private func emit(_ data: Data, to state: inout State) {
-        if let sink { sink(data) } else { state.body.append(data) }
+    private func emit(_ data: Data) async throws {
+        try Task.checkCancellation()
+        if let sink { try await sink(data) } else { body.append(data) }
     }
 
-    func send(_ text: String) {
-        state.withLock { state in
-            guard !state.finished else { return }
-            if !state.started {
-                emit(chunk(["role": "assistant", "content": ""]), to: &state)
-                state.started = true
-            }
-            if !text.isEmpty { emit(chunk(["content": text]), to: &state) }
-        }
+    private func start() -> Data {
+        guard !started else { return Data() }
+        started = true
+        return chunk(["role": "assistant", "content": ""])
     }
 
-    func response(_ result: LLMTranslation, stream: Bool, includeUsage: Bool) -> HTTPResponse {
+    func send(_ text: String) async throws {
+        guard !text.isEmpty else { return }
+        try await emit(start() + chunk(["content": text]))
+    }
+
+    func response(_ result: LLMTranslation, stream: Bool, includeUsage: Bool) async throws -> HTTPResponse {
         let reason = result.truncated ? "length" : "stop"
         let usage = ["prompt_tokens": result.inputTokens, "completion_tokens": result.outputTokens,
                      "total_tokens": result.inputTokens + result.outputTokens]
@@ -82,18 +82,15 @@ final class ChatStream: Sendable {
             object["usage"] = usage
             return .json(status: 200, json(object))
         }
-        send("")
-        return state.withLock { state in
-            state.finished = true
-            emit(chunk([:], finish: reason), to: &state)
-            if includeUsage {
-                var object = envelope([], stream: true)
-                object["usage"] = usage
-                emit(event(object), to: &state)
-            }
-            emit(Data("data: [DONE]\n\n".utf8), to: &state)
-            return HTTPResponse(status: 200, headers: ["Content-Type": "text/event-stream"], body: state.body)
+        var end = start() + chunk([:], finish: reason)
+        if includeUsage {
+            var object = envelope([], stream: true)
+            object["usage"] = usage
+            end.append(event(object))
         }
+        end.append(Data("data: [DONE]\n\n".utf8))
+        try await emit(end)
+        return HTTPResponse(status: 200, headers: ["Content-Type": "text/event-stream"], body: body)
     }
 }
 
@@ -147,7 +144,7 @@ extension DeepLXHandler {
                 try await monitor?()
                 result = try await rawChat(dto, context: context, delta: delta)
             }
-            return response.response(result, stream: streaming, includeUsage: dto.stream_options?.include_usage == true)
+            return try await response.response(result, stream: streaming, includeUsage: dto.stream_options?.include_usage == true)
         } catch let error as InvalidRequest { return failure(400, error.message) }
         catch let error as TranslationEngineError { return failure(error.httpStatus, error.userMessage) }
         catch { return failure(503, "Generation failed") }

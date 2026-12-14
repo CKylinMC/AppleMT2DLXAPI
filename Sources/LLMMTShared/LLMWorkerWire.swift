@@ -22,7 +22,7 @@ extension ChatMessage {
     }
 }
 
-typealias TextSink = @Sendable (String) -> Void
+typealias TextSink = @Sendable (String) async throws -> Void
 
 /// 每个标准输入/输出行各承载一个 JSON 帧；不经过 HTTP 或磁盘。
 struct LLMWorkerRequest: Codable, Sendable {

@@ -81,7 +81,10 @@ final class LLMController {
     private(set) var replacing = false
     var current: LocalModel { models.first { $0.id == defaultID } ?? .builtin }
     var installed: [LocalModel] { models.filter { isInstalled($0) } }
-    var exposed: [LocalModel] { installed.filter { $0.verified && $0.id != blockedID } }
+    var exposed: [LocalModel] {
+        let checkingID = !downloading && phase.isPreparing ? operation?.id : nil
+        return installed.filter { $0.verified && $0.id != blockedID && $0.id != checkingID }
+    }
     private var blockedID: String?
     var busy: Bool { phase.isPreparing || phase == .removing }
     func directory(_ model: LocalModel) -> URL { model.store(in: modelStore).installed }
@@ -324,6 +327,10 @@ final class LLMController {
         defaults.removeObject(forKey: Self.pauseKey)
         downloading = download
         operation = model
+        if !download {
+            queuePassedSelfTest = false
+            actual = .apple
+        }
         guard download || prepare != nil || store.isInstalled else {
             phase = hasPartial(model) ? .paused : .removed
             return
@@ -368,7 +375,18 @@ final class LLMController {
                     if leases == 0 { await session.drainAndUnload() }
                     try Task.checkCancellation()
                     phase = .testing
-                    checked.translates = try await test(model, path: path, session: session)
+                    do {
+                        checked.translates = try await test(model, path: path, session: session)
+                    } catch {
+                        // 只撤销本次实际复检的已安装模型。取消或暂存文件失败均保留旧记录。
+                        guard preparingID == id, !Task.isCancelled else { return }
+                        if case TranslationEngineError.queueFull = error { throw error }
+                        if case TranslationEngineError.queueFlushed = error { throw error }
+                        checked.verified = false
+                        checked.translates = false
+                        persist(checked)
+                        throw error
+                    }
                 }
                 guard preparingID == id else { return }
                 checked.verified = true

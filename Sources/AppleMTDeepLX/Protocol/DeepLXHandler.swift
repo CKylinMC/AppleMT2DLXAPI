@@ -279,7 +279,7 @@ final class DeepLXHandler: Sendable {
         if allowCache, !includeDiagnostics, let cache = context.cache {
             let key = LLMCache.Key(generation: context.generation, model: context.model.id + "@" + context.model.revision,
                                    source: source, target: target.code, texts: texts.map { Data($0.utf8) })
-            return (try await cache.resolve(key, work: work), target.code)
+            return (try await cache.resolve(key, timing: context.timing, work: work), target.code)
         }
         return (try await work(), target.code)
     }

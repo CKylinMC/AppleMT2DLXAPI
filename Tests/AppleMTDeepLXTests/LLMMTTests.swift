@@ -928,6 +928,34 @@ struct LLMMTTests {
         #expect(roundTrip.results.first?.text == original)
     }
 
+    @Test func preservedTermsMayMoveOnlyWithinTheSameStructure() async throws {
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let rules = try LLMRules(glossary: [
+            .init(expression: #"\b[AB]\b"#, isRegex: true, caseSensitive: true, preserve: true)
+        ]).compiled()
+        let text = "A is owned by B"
+        let doc = try LLMPipeline.plan(text, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate([doc], target: target, rules: rules, includeDiagnostics: false) {
+            #expect($0.greedy)
+            #expect($0.prompt.hasSuffix("⟦0⟧ is owned by ⟦1⟧"))
+            return .init(text: "⟦1⟧ 拥有 ⟦0⟧", stop: .end)
+        }
+        #expect(result.results.first?.text == "B 拥有 A")
+        func lock(_ value: String) throws -> LLMFormat.Segment {
+            try #require(try segment(value)).protecting(rules.terms, source: "EN", target: "ZH").segment
+        }
+        let plain = try lock(text)
+        for bad in ["⟦1⟧ 拥有 ⟦1⟧", "⟦1⟧ 拥有", "⟦2⟧ 拥有 ⟦0⟧"] {
+            #expect(plain.restore(bad) == nil)
+        }
+        let html = try lock("<b>A</b> and B")
+        #expect(html.masked == "⟦0⟧⟦1⟧ and ⟦2⟧")
+        #expect(html.restore("⟦2⟧⟦1⟧ 和 ⟦0⟧") == nil)
+        let mixed = try lock("A and B pay %s then %d now")
+        #expect(mixed.restore("⟦1⟧ 和 ⟦0⟧ 支付 ⟦2⟧、⟦3⟧") == "B 和 A 支付 %s、%d")
+        #expect(mixed.restore("⟦1⟧ 和 ⟦0⟧ 支付 ⟦3⟧、⟦2⟧") == nil)
+    }
+
     @Test func previousRulesDecodeAndStylesPersist() throws {
         let original = LLMRules(glossary: [.init(expression: "A", translation: "B")],
                                 conditions: [.init(name: "old", pattern: "(?i)hello", prompt: "world")])
@@ -983,16 +1011,155 @@ struct LLMMTTests {
         }
     }
 
+    @Test func inflightRequestsRespectBothTimeoutsButShareCompletedResults() async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let body = #"{"text":"Same input","target_lang":"ZH"}"#
+            await fake.setGenerating(true)
+            let first = Task { await post(router, body) }
+            defer { first.cancel() }
+            try await eventually { await fake.prompts.count == 1 }
+
+            llm.queueTimeoutSeconds = 1
+            let shorterWait = Task { await post(router, body) }
+            defer { shorterWait.cancel() }
+            try await eventually { await stats.snapshot().queued == 1 }
+            llm.executionTimeoutSeconds = 3
+            let shorterExecution = Task { await post(router, body) }
+            defer { shorterExecution.cancel() }
+            try await eventually { await stats.snapshot().queued == 2 }
+            #expect(await shorterWait.value.status == 429)
+            #expect(await shorterExecution.value.status == 429)
+            await fake.setGenerating(false)
+            #expect(await first.value.status == 200)
+            #expect(await post(router, body).status == 200)
+            #expect(llm.cache.hits == 1 && llm.cache.count == 1)
+            #expect(await fake.prompts.count == 1)
+        }
+    }
+
+    @Test func laterFlightDoesNotOverwriteFirstCachedResult() async throws {
+        let cache = LLMCache()
+        let key = LLMCache.Key(generation: cache.generation, model: "fixture", source: nil,
+                               target: "ZH", texts: [Data("sample".utf8)])
+        let gate = FakeWorker()
+        await gate.setGenerating(true)
+        let late = Task {
+            try await cache.resolve(key, timing: .total(.seconds(30))) {
+                _ = try await gate.translate(.init(prompt: "waiting", maxTokens: 5, greedy: true))
+                return LLMTranslation(results: [.init(text: "later", detectedSourceCode: "EN")])
+            }
+        }
+        defer { late.cancel() }
+        try await eventually { await gate.prompts.count == 1 }
+        _ = try await cache.resolve(key, timing: .total(.seconds(5))) {
+            LLMTranslation(results: [.init(text: "first", detectedSourceCode: "EN")])
+        }
+        await gate.setGenerating(false)
+        #expect(try await late.value.results.first?.text == "later")
+        let hit = try await cache.resolve(key, timing: .total(.seconds(10))) {
+            Issue.record("Expected a cache hit")
+            return LLMTranslation(results: [])
+        }
+        #expect(hit.results.first?.text == "first")
+    }
+
     @Test func cacheExpirationAndEviction() async throws {
         let cache = LLMCache(capacity: 670, ttl: .milliseconds(120))
         func read(_ text: String) async throws {
             let key = LLMCache.Key(generation: cache.generation, model: "demo", source: nil, target: "ZH", texts: [Data(text.utf8)])
-            _ = try await cache.resolve(key) { LLMTranslation(results: [.init(text: text, detectedSourceCode: "EN")]) }
+            _ = try await cache.resolve(key, timing: .total(.seconds(1))) {
+                LLMTranslation(results: [.init(text: text, detectedSourceCode: "EN")])
+            }
         }
         for text in ["A", "B", "A", "C", "A", "B"] { try await read(text) }
         #expect(cache.count == 2 && cache.hits == 2)
         try await eventually { cache.count == 0 }
         #expect(cache.bytes == 0)
+    }
+
+    private func streamRequest(_ text: String) throws -> HTTPRequest {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "model": LocalModel.builtin.id + ":translate", "stream": true,
+            "stream_options": ["include_usage": true], "target_lang": "ZH",
+            "messages": [["role": "user", "content": text]]
+        ])
+        return HTTPRequest(method: "POST", path: "/v1/chat/completions", query: [:], headers: [:], body: body)
+    }
+
+    @Test func streamedLiteralsAreBatchedAndAwaitedBeforeGeneration() async throws {
+        try await withHarness { store, llm, router, fake, _ in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let prefix = String(repeating: "\n", count: 20_000)
+                + "~~~\n" + String(repeating: "🌿", count: 5_000) + "\n~~~\n"
+            let request = try streamRequest(prefix + "Begin")
+            let slow = PausedStream()
+            let task = Task { await router.handle(request, stream: slow.write) }
+            defer { task.cancel() }
+            try await eventually { slow.active == 1 }
+            #expect(slow.frames.count == 1)
+            #expect(await fake.prompts.isEmpty)
+            slow.paused = false
+            #expect(await task.value.status == 200)
+            #expect(slow.peak == 1)
+            let frames = String(decoding: slow.frames.reduce(Data(), +), as: UTF8.self)
+            #expect(frames.hasSuffix("data: [DONE]\n\n"))
+            #expect(frames.contains("total_tokens"))
+            var contents: [String] = []
+            for line in frames.components(separatedBy: "\n\n") where line.hasPrefix("data: {") {
+                let object = try JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any]
+                let choices = object?["choices"] as? [[String: Any]]
+                let delta = choices?.first?["delta"] as? [String: String]
+                if let value = delta?["content"], !value.isEmpty { contents.append(value) }
+            }
+            #expect(contents.count == 6)
+            #expect(contents.allSatisfy { $0.utf8.count <= 8195 })
+            #expect(contents.last == "译：Begin")
+            #expect(contents.joined() == prefix + "译：Begin")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func blockedStreamReleasesQueueAfterCancellationOrTimeout(cancel: Bool) async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.executionTimeoutSeconds = cancel ? 5 : 1
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let request = try streamRequest("\nWaiting")
+            let slow = PausedStream()
+            let task = Task { await router.handle(request, stream: slow.write) }
+            defer { task.cancel() }
+            try await eventually { slow.active == 1 }
+            if cancel { task.cancel() }
+            #expect(await task.value.status == 429)
+            try await eventually { await stats.snapshot().running == 0 }
+            #expect(slow.active == 0 && slow.frames.count == 1)
+            #expect(await fake.prompts.isEmpty)
+            #expect(await post(router, #"{"text":"Next","target_lang":"ZH"}"#).status == 200)
+        }
+    }
+
+    @Test func loopbackStreamingResetCancelsAfterFirstChunk() async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let client = try LoopbackHTTPClient(port: #require(server.port))
+            await fake.setGenerating(true)
+            let request = try streamRequest("\nAfter first chunk")
+            try client.post(String(decoding: request.body, as: UTF8.self), path: request.path)
+            try await eventually { await fake.prompts.count == 1 }
+            try client.reset()
+            try await eventually { await fake.cancelledCalls == 1 }
+            try await eventually { await stats.snapshot().running == 0 }
+        }
     }
 
     @Test func chatAuthStreamingAndRulesAreIsolatedFromDeepLX() async throws {
@@ -1024,6 +1191,69 @@ struct LLMMTTests {
             #expect(llm.cache.count == 0)
             #expect(await post(router, #"{"text":"Hi","target_lang":"EN"}"#, authenticated: false).status == 200)
         }
+    }
+
+    @Test func installedModelRecheckUpdatesBothCapabilitiesAndPersistsFailure() async throws {
+        let suite = "recheck.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        func controller() -> LLMController {
+            LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                          makeQueue: { _ in LLMQueue(stats: stats) { request, _ in try await fake.translate(request) } })
+        }
+        let llm = controller()
+        let store = SettingsStore(defaults: defaults)
+        try store.update { $0.chatEnabled = true }
+        let handler = DeepLXHandler(store: store, llm: llm) { _, _, _ in [] }
+        let router = Router(handler: handler, authGuard: AuthGuard())
+        let id = LocalModel.builtin.id
+        func listed() async throws -> [String] {
+            let request = HTTPRequest(method: "GET", path: "/v1/models", query: [:], headers: [:], body: Data())
+            let body = try decode(await router.handle(request))
+            return try #require(body["data"] as? [[String: Any]]).compactMap { $0["id"] as? String }
+        }
+        func direct(_ name: String) async -> Int {
+            let body = #"{"model":"\#(name)","messages":[{"role":"user","content":"Hi"}]}"#
+            return await post(router, body, path: "/v1/chat/completions").status
+        }
+
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        #expect(try await listed() == [id, id + ":translate"])
+        await fake.setTesting(true)
+        llm.use(llm.current)
+        try await eventually { await fake.selfTests == 2 }
+        #expect(try await listed().isEmpty)
+        #expect(await direct(id) == 503)
+        llm.pause()
+        #expect(controller().current.translates && llm.current.verified)
+
+        await fake.setSelfTestReply(.init(stop: .failure))
+        await fake.setTesting(false)
+        llm.resume()
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple)
+        #expect(try await listed().isEmpty)
+        #expect(await direct(id) == 503)
+        #expect(await direct(id + ":translate") == 503)
+        let saved = controller().current
+        #expect(!saved.verified && !saved.translates)
+
+        await fake.setSelfTestReply(.init(text: "Good morning", stop: .end))
+        llm.resume()
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple)
+        #expect(try await listed() == [id])
+        #expect(await direct(id) == 200)
+        #expect(await direct(id + ":translate") == 503)
+
+        await fake.setSelfTestReply(.init(text: "早上好", stop: .end))
+        llm.resume()
+        try await eventually { llm.actual == .llm }
+        #expect(try await listed() == [id, id + ":translate"])
+        #expect(controller().current.translates)
     }
 
     #if arch(arm64)
@@ -1072,6 +1302,7 @@ struct LLMMTTests {
         llm.download(llm.current)
         try await eventually { !llm.busy }
         #expect(llm.actual == .llm)
+        #expect(llm.exposed.contains(llm.current) && llm.current.translates)
         #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("abc".utf8))
         await fake.setFailing(false)
         try stage(store, "new")
@@ -1156,7 +1387,28 @@ struct LLMMTTests {
     }
 }
 
+@MainActor
+private final class PausedStream {
+    var paused = true
+    var frames: [Data] = []
+    var active = 0
+    var peak = 0
+
+    func write(_ data: Data) async throws {
+        active += 1
+        defer { active -= 1 }
+        peak = max(peak, active)
+        frames.append(data)
+        while paused { try await Task.sleep(for: .milliseconds(5)) }
+    }
+}
+
 private actor FakeWorker {
+    private var testing = false
+    private var selfTestReply = LLMWorkerReply(text: "早上好。", stop: .end)
+    func setTesting(_ value: Bool) { testing = value }
+    func setSelfTestReply(_ reply: LLMWorkerReply) { selfTestReply = reply }
+
     var directories = [URL]()
     var preparations = 0
     var selfTests = 0
@@ -1191,12 +1443,13 @@ private actor FakeWorker {
         if request.prompt.hasSuffix("Good morning.") {
             if failing && request.directory?.lastPathComponent.hasSuffix(".partial") == true { return .init(stop: .failure) }
             selfTests += 1
-            return LLMWorkerReply(text: "早上好。", stop: .end)
+            while testing { try await Task.sleep(for: .milliseconds(2)) }
+            return selfTestReply
         }
         prompts.append(request.prompt)
         greedy.append(request.greedy)
         if let text = request.messages?.last?.content {
-            request.onDelta?(text)
+            try await request.onDelta?(text)
             return .init(text: text, stop: .end, inputTokens: 1, outputTokens: 1)
         }
         do {
