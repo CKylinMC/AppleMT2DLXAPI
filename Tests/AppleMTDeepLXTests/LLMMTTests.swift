@@ -382,7 +382,7 @@ struct LLMMTTests {
         #expect(!LanguageCodes.isValidTargetCode("PT-*"))
         for isSource in [true, false] {
             var rules = LLMRules()
-            rules.glossary = ["PT", "PT-*", "PT-PT", "PT-BR"].map { code in
+            rules.glossary = ["PT", "PT-*", "PT-PT", "PT-BR"].map { (code: String) in
                 .init(expression: "car", translation: "rendering \(code)",
                       languages: isSource ? .init(source: code) : .init(target: code))
             }
@@ -458,6 +458,7 @@ struct LLMMTTests {
 
     @Test func modelSourceLanguageIsPassedOnlyWhenEnabledAndExplicit() async throws {
         try await withHarness { _, llm, router, fake, _ in
+            llm.cacheEnabled = false // 此用例逐次检查传给模型的原始提示。
             llm.select(.llm)
             try await eventually { llm.actual == .llm }
             #expect(!llm.passExplicitSource)
@@ -608,6 +609,7 @@ struct LLMMTTests {
     @Test func queueFullAndDeadlineUseTheExistingRetryResponse() async throws {
         try await withHarness(queueLimit: 1) { _, llm, router, fake, stats in
             llm.executionTimeoutSeconds = 1
+            llm.cacheEnabled = false // 用相同内容压满队列，独立验证过载行为。
             llm.select(.llm)
             try await eventually { llm.actual == .llm }
             await fake.setGenerating(true)
@@ -807,6 +809,7 @@ struct LLMMTTests {
             #!/bin/sh
             while IFS= read -r request; do
                 case "$request" in
+                    *'"where"'*) printf '{"stop":"end","text":"%s"}\\n' "$1" ;;
                     *'"hold"'*) printf '%s\\n' "$$" > "$1/active" ;;
                     *) printf '%s' '{"stop":"end",'; printf '%s\\n' '"text":"reply"}' ;;
                 esac
@@ -823,6 +826,14 @@ struct LLMMTTests {
                     return LLMTranslation(results: [.init(text: model.text, detectedSourceCode: "EN")])
                 }
                 #expect(output.results.map(\.text) == ["reply"])
+            }
+            for path in [fixture.appending(path: "second"), fixture] {
+                let output = try await queue.submit(timing: .total(.seconds(5))) { execution in
+                    let reply = try await client.generate(.init(prompt: "where", maxTokens: 8, greedy: true,
+                                                                 directory: path), execution)
+                    return LLMTranslation(results: [.init(text: reply.text, detectedSourceCode: "EN")])
+                }
+                #expect(output.results.first?.text == path.path)
             }
             let held = Task {
                 try await queue.submit(timing: .total(.seconds(5))) { execution in
@@ -876,6 +887,689 @@ struct LLMMTTests {
         try model.remove()
         #expect(!fm.fileExists(atPath: model.installed.path))
     }
+
+    @Test func styleAndPreservationUseOriginalSurfacesAndConditions() async throws {
+        var rules = LLMRules()
+        rules.styles = [.init(id: "tech", name: "技术", prompt: "技术文风")]
+        rules.selectedStyleID = "tech"
+        rules.globalEnabled = true
+        rules.globalPrompt = "全局要求"
+        rules.conditions = [.init(name: "命中", pattern: "agent", prompt: "本段说明", isRegex: false, caseSensitive: false)]
+        rules.glossary = [
+            .init(expression: "agent", translation: "错误覆盖"),
+            .init(expression: #"(?i)\bagents?\b"#, isRegex: true, preserve: true),
+            .init(expression: "agents", preserve: true),
+            .init(expression: "test", translation: "测试")
+        ]
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let source = "Agent agents AGENTS\nTest Agent with agents and AGENTS."
+        let doc = try LLMPipeline.plan(source, explicitSource: "EN", target: target)
+        var compiled = try rules.compiled()
+        compiled.extra = "临时要求"
+        let result = try await LLMPipeline.translate([doc], target: target, rules: compiled, includeDiagnostics: true) { request in
+            let fields = ["技术文风", "全局要求", "临时要求", "本段说明", "Test 翻译成 测试"]
+            let indices = fields.compactMap { request.prompt.range(of: $0)?.lowerBound }
+            #expect(indices.count == fields.count && indices.sorted() == indices)
+            #expect(!request.prompt.contains("错误覆盖"))
+            #expect(request.prompt.hasSuffix("Test ⟦0⟧ with ⟦1⟧ and ⟦2⟧."))
+            return .init(text: "测试 ⟦0⟧、⟦1⟧ 和 ⟦2⟧。", stop: .end)
+        }
+        #expect(result.results.first?.text == "Agent agents AGENTS\n测试 Agent、agents 和 AGENTS。")
+        #expect(result.diagnostics.first?.route == .preserved)
+        #expect(result.diagnostics.last?.hints.first?.ranges.count == 3)
+        let literal = try LLMRules.compile(.init(name: "C++", pattern: "C++", prompt: "code", isRegex: false))
+        #expect(literal.regex.numberOfMatches(in: "C++ c++ C", range: NSRange(location: 0, length: 9)) == 1)
+        let original = "Open <b>Agent</b> with {{name}} and `agents`."
+        let formatted = try LLMPipeline.plan(original, explicitSource: "EN", target: target)
+        let roundTrip = try await LLMPipeline.translate([formatted], target: target, rules: compiled, includeDiagnostics: true) {
+            .init(text: $0.prompt.components(separatedBy: "\n\n").last ?? "", stop: .end)
+        }
+        #expect(roundTrip.diagnostics.first?.hints.first?.ranges.count == 1)
+        #expect(roundTrip.results.first?.text == original)
+    }
+
+    @Test func preservedTermsMayMoveOnlyWithinTheSameStructure() async throws {
+        let target = try #require(LLMLanguage(code: "ZH"))
+        let rules = try LLMRules(glossary: [
+            .init(expression: #"\b[AB]\b"#, isRegex: true, caseSensitive: true, preserve: true)
+        ]).compiled()
+        let text = "A is owned by B"
+        let doc = try LLMPipeline.plan(text, explicitSource: "EN", target: target)
+        let result = try await LLMPipeline.translate([doc], target: target, rules: rules, includeDiagnostics: false) {
+            #expect($0.greedy)
+            #expect($0.prompt.hasSuffix("⟦0⟧ is owned by ⟦1⟧"))
+            return .init(text: "⟦1⟧ 拥有 ⟦0⟧", stop: .end)
+        }
+        #expect(result.results.first?.text == "B 拥有 A")
+        func lock(_ value: String) throws -> LLMFormat.Segment {
+            try #require(try segment(value)).protecting(rules.terms, source: "EN", target: "ZH").segment
+        }
+        let plain = try lock(text)
+        for bad in ["⟦1⟧ 拥有 ⟦1⟧", "⟦1⟧ 拥有", "⟦2⟧ 拥有 ⟦0⟧"] {
+            #expect(plain.restore(bad) == nil)
+        }
+        let html = try lock("<b>A</b> and B")
+        #expect(html.masked == "⟦0⟧⟦1⟧ and ⟦2⟧")
+        #expect(html.restore("⟦2⟧⟦1⟧ 和 ⟦0⟧") == nil)
+        let mixed = try lock("A and B pay %s then %d now")
+        #expect(mixed.restore("⟦1⟧ 和 ⟦0⟧ 支付 ⟦2⟧、⟦3⟧") == "B 和 A 支付 %s、%d")
+        #expect(mixed.restore("⟦1⟧ 和 ⟦0⟧ 支付 ⟦3⟧、⟦2⟧") == nil)
+    }
+
+    @Test func legacyWhitespaceRegexLoadsWithOtherRules() async throws {
+        let suite = "legacy.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let json = """
+        {"globalEnabled":true,"globalPrompt":"legacy global","conditionsEnabled":true,
+         "conditions":[{"id":"\(UUID())","enabled":true,"name":"空格","pattern":"  ","prompt":"two spaces","languages":{}}],
+         "glossaryEnabled":true,"glossary":[{"id":"\(UUID())","enabled":true,"expression":"agent",
+         "translation":"智能体","isRegex":false,"caseSensitive":false,"languages":{}}]}
+        """
+        defaults.set(Data(json.utf8), forKey: "translation.llm.rules.v1")
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        let llm = LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                                makeQueue: { _ in LLMQueue(stats: stats) { request, _ in try await fake.translate(request) } })
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        #expect(llm.ruleLoadIssue == nil)
+        let compiled = try llm.rules.compiled()
+        let input = try #require(try segment("One  agent"))
+        let prompt = try LLMPipeline.buildPrompt(input, source: "EN", target: #require(LLMLanguage(code: "ZH")),
+                                                 neighbor: nil, rules: compiled)
+        #expect(prompt.text.contains("two spaces"))
+        #expect(prompt.text.contains("legacy global"))
+        #expect(prompt.text.contains("智能体"))
+        var rule = try #require(llm.rules.conditions.first)
+        rule.isRegex = true
+        #expect(try LLMRules.compile(rule).regex.pattern == "  ")
+        rule.isRegex = false
+        #expect(throws: LLMRules.Issue.blank) { try LLMRules.compile(rule) }
+    }
+
+    @Test func previousRulesDecodeAndStylesPersist() throws {
+        let original = LLMRules(glossary: [.init(expression: "A", translation: "B")],
+                                conditions: [.init(name: "old", pattern: "(?i)hello", prompt: "world")])
+        let stored = try JSONEncoder().encode(original)
+        let suite = "test.rules.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(stored, forKey: "translation.llm.rules.v1")
+        let llm = LLMController(stats: .init(), defaults: defaults)
+        var decoded = try JSONDecoder().decode(LLMRules.self, from: stored)
+        #expect(try decoded.compiled().conditions[0].regex.numberOfMatches(
+            in: "HELLO", range: NSRange(location: 0, length: 5)) == 1)
+        #expect(try decoded.compiled().style.isEmpty)
+        decoded.styles = [.init(id: "custom", name: "Custom", prompt: "customized")]
+        try llm.saveRules(decoded)
+        llm.selectStyle("custom")
+        let data = try #require(defaults.data(forKey: "translation.llm.rules.v1"))
+        #expect(try JSONDecoder().decode(LLMRules.self, from: data).compiled().style == "customized")
+    }
+
+    @Test func httpCacheCoalescesAndIgnoresLateWrites() async throws {
+        try await withHarness { store, llm, router, fake, _ in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let body = #"{"text":"Hello world","target_lang":"ZH"}"#
+            await fake.setGenerating(true)
+            let first = Task { await post(router, body) }
+            try await eventually { await fake.prompts.count == 1 }
+            let second = Task { await post(router, body, path: "/v1/translate") }
+            try await eventually { llm.cache.requests == 2 }
+            first.cancel()
+            #expect(await first.value.status == 429)
+            await fake.setGenerating(false)
+            #expect(await second.value.status == 200)
+            llm.executionTimeoutSeconds = 17
+            try store.update { $0.port = 34561 }
+            #expect(try decode(await post(router, body))["method"] as? String == "Free")
+            #expect(await fake.prompts.count == 1)
+            #expect(llm.cache.hits == 1 && llm.cache.count == 1)
+            llm.selectStyle("casual")
+            #expect(llm.cache.count == 0)
+            await fake.setGenerating(true)
+            let late = Task { await post(router, body) }
+            try await eventually { await fake.prompts.count == 2 }
+            llm.cache.clear()
+            await fake.setGenerating(false)
+            #expect(await late.value.status == 200)
+            #expect(llm.cache.count == 0)
+            #expect(await fake.prompts.last?.contains("朋友") == true)
+            llm.cacheEnabled = false
+            #expect(await post(router, body).status == 200)
+            #expect(await fake.prompts.count == 3 && llm.cache.count == 0)
+        }
+    }
+
+    @Test func inflightRequestsRespectBothTimeoutsButShareCompletedResults() async throws {
+        try await withHarness { _, llm, router, fake, stats in
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let body = #"{"text":"Same input","target_lang":"ZH"}"#
+            await fake.setGenerating(true)
+            let first = Task { await post(router, body) }
+            defer { first.cancel() }
+            try await eventually { await fake.prompts.count == 1 }
+
+            llm.queueTimeoutSeconds = 1
+            let shorterWait = Task { await post(router, body) }
+            defer { shorterWait.cancel() }
+            try await eventually { await stats.snapshot().queued == 1 }
+            llm.executionTimeoutSeconds = 3
+            let shorterExecution = Task { await post(router, body) }
+            defer { shorterExecution.cancel() }
+            try await eventually { await stats.snapshot().queued == 2 }
+            #expect(await shorterWait.value.status == 429)
+            #expect(await shorterExecution.value.status == 429)
+            await fake.setGenerating(false)
+            #expect(await first.value.status == 200)
+            #expect(await post(router, body).status == 200)
+            #expect(llm.cache.hits == 1 && llm.cache.count == 1)
+            #expect(await fake.prompts.count == 1)
+        }
+    }
+
+    @Test func laterFlightDoesNotOverwriteFirstCachedResult() async throws {
+        let cache = LLMCache()
+        let key = LLMCache.Key(generation: cache.generation, model: "fixture", source: nil,
+                               target: "ZH", texts: [Data("sample".utf8)])
+        let gate = FakeWorker()
+        await gate.setGenerating(true)
+        let late = Task {
+            try await cache.resolve(key, timing: .total(.seconds(30))) {
+                _ = try await gate.translate(.init(prompt: "waiting", maxTokens: 5, greedy: true))
+                return LLMTranslation(results: [.init(text: "later", detectedSourceCode: "EN")])
+            }
+        }
+        defer { late.cancel() }
+        try await eventually { await gate.prompts.count == 1 }
+        _ = try await cache.resolve(key, timing: .total(.seconds(5))) {
+            LLMTranslation(results: [.init(text: "first", detectedSourceCode: "EN")])
+        }
+        await gate.setGenerating(false)
+        #expect(try await late.value.results.first?.text == "later")
+        let hit = try await cache.resolve(key, timing: .total(.seconds(10))) {
+            Issue.record("Expected a cache hit")
+            return LLMTranslation(results: [])
+        }
+        #expect(hit.results.first?.text == "first")
+    }
+
+    @Test func cacheExpirationAndEviction() async throws {
+        let cache = LLMCache(capacity: 670, ttl: .milliseconds(120))
+        func read(_ text: String) async throws {
+            let key = LLMCache.Key(generation: cache.generation, model: "demo", source: nil, target: "ZH", texts: [Data(text.utf8)])
+            _ = try await cache.resolve(key, timing: .total(.seconds(1))) {
+                LLMTranslation(results: [.init(text: text, detectedSourceCode: "EN")])
+            }
+        }
+        for text in ["A", "B", "A", "C", "A", "B"] { try await read(text) }
+        #expect(cache.count == 2 && cache.hits == 2)
+        try await eventually { cache.count == 0 }
+        #expect(cache.bytes == 0)
+    }
+
+    @Test func cacheBatchEvictionPreservesRecencyAndAccounting() async throws {
+        let unit = 322 // 固定开销 320 + 1 字节原文 + 1 字节译文
+        let cache = LLMCache(capacity: 8 * unit)
+        func read(_ id: UInt8, units: Int = 1) async throws -> Bool {
+            let key = LLMCache.Key(generation: cache.generation, model: "demo", source: nil, target: "ZH", texts: [Data([id])])
+            let hits = cache.hits
+            _ = try await cache.resolve(key, timing: .total(.seconds(1))) {
+                let text = String(repeating: "a", count: 1 + (units - 1) * unit)
+                return LLMTranslation(results: [.init(text: text, detectedSourceCode: "EN")])
+            }
+            return cache.hits > hits
+        }
+        for id in UInt8(0)..<8 { #expect(try await !read(id)) }
+        for id in [UInt8(0), 3, 3] { #expect(try await read(id)) }
+        #expect(try await !read(8, units: 5)) // 淘汰 1、2、4、5、6
+        #expect(cache.count == 4 && cache.bytes == cache.capacity)
+        for id in [UInt8(7), 0, 3, 8] { #expect(try await read(id)) }
+        #expect(try await !read(1))
+        #expect(try await !read(9, units: 8))
+        #expect(cache.count == 1 && cache.bytes == cache.capacity)
+        #expect(try await !read(10, units: 9))
+        #expect(try await read(9))
+        cache.clear()
+        #expect(cache.count == 0 && cache.bytes == 0 && cache.hits == 0 && cache.requests == 0)
+        #expect(try await !read(9))
+        #expect(cache.count == 1 && cache.bytes == unit)
+    }
+
+    private func streamRequest(_ text: String, translate: Bool = true) throws -> HTTPRequest {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "model": LocalModel.builtin.id + (translate ? ":translate" : ""), "stream": true,
+            "stream_options": ["include_usage": true], "target_lang": "ZH",
+            "messages": [["role": "user", "content": text]]
+        ])
+        return HTTPRequest(method: "POST", path: "/v1/chat/completions", query: [:], headers: [:], body: body)
+    }
+
+    @Test func streamedLiteralsAreBatchedAndAwaitedBeforeGeneration() async throws {
+        try await withHarness { store, llm, router, fake, _ in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let prefix = String(repeating: "\n", count: 20_000)
+                + "~~~\n" + String(repeating: "🌿", count: 5_000) + "\n~~~\n"
+            let request = try streamRequest(prefix + "Begin")
+            let slow = PausedStream()
+            let task = Task { await router.handle(request, stream: slow.write) }
+            defer { task.cancel() }
+            try await eventually { slow.active == 1 }
+            #expect(slow.frames.count == 1)
+            #expect(await fake.prompts.isEmpty)
+            slow.paused = false
+            #expect(await task.value.status == 200)
+            #expect(slow.peak == 1)
+            let frames = String(decoding: slow.frames.reduce(Data(), +), as: UTF8.self)
+            #expect(frames.hasSuffix("data: [DONE]\n\n"))
+            #expect(frames.contains("total_tokens"))
+            var contents: [String] = []
+            for line in frames.components(separatedBy: "\n\n") where line.hasPrefix("data: {") {
+                let object = try JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any]
+                let choices = object?["choices"] as? [[String: Any]]
+                let delta = choices?.first?["delta"] as? [String: String]
+                if let value = delta?["content"], !value.isEmpty { contents.append(value) }
+            }
+            #expect(contents.count == 6)
+            #expect(contents.allSatisfy { $0.utf8.count <= 8195 })
+            #expect(contents.last == "译：Begin")
+            #expect(contents.joined() == prefix + "译：Begin")
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func blockedStreamReleasesQueueAfterCancellationOrTimeout(cancel: Bool) async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.executionTimeoutSeconds = cancel ? 5 : 1
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let request = try streamRequest("\nWaiting")
+            let slow = PausedStream()
+            let task = Task { await router.handle(request, stream: slow.write) }
+            defer { task.cancel() }
+            try await eventually { slow.active == 1 }
+            if cancel { task.cancel() }
+            #expect(await task.value.status == 429)
+            try await eventually { await stats.snapshot().running == 0 }
+            #expect(slow.active == 0 && slow.frames.count == 1)
+            #expect(await fake.prompts.isEmpty)
+            #expect(await post(router, #"{"text":"Next","target_lang":"ZH"}"#).status == 200)
+        }
+    }
+
+    @Test func loopbackStreamingResetCancelsAfterFirstChunk() async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router)
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let client = try LoopbackHTTPClient(port: #require(server.port))
+            await fake.setGenerating(true)
+            let request = try streamRequest("\nAfter first chunk")
+            try client.post(String(decoding: request.body, as: UTF8.self), path: request.path)
+            try await eventually { await fake.prompts.count == 1 }
+            try client.reset()
+            try await eventually { await fake.cancelledCalls == 1 }
+            try await eventually { await stats.snapshot().running == 0 }
+        }
+    }
+
+    @Test(arguments: ["content", "done", "zero", "none"])
+    func loopbackStreamWriteDeadlineAndKeepAlive(block: String) async throws {
+        try await withHarness { store, llm, router, fake, stats in
+            try store.update { $0.chatEnabled = true }
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            let server = try LoopbackHTTPServer(router: router, streamWriteTimeout: 0.1) { data in
+                switch block {
+                case "content": data.range(of: Data("chat.completion.chunk".utf8)) != nil
+                case "done": data.range(of: Data("data: [DONE]".utf8)) != nil
+                case "zero": data == Data("0\r\n\r\n".utf8)
+                default: false
+                }
+            }
+            defer { server.stop() }
+            try await eventually { server.port != nil }
+            let client = try LoopbackHTTPClient(port: #require(server.port))
+            let request = try streamRequest("\nHello")
+            if block == "none" { await fake.setGenerating(true) }
+            try client.post(String(decoding: request.body, as: UTF8.self), path: request.path)
+            if block == "none" {
+                // 生成间隔大于写入时限：上一次写入完成后应已取消计时器。
+                try await eventually { await fake.prompts.count == 1 }
+                try await Task.sleep(for: .milliseconds(200))
+                await fake.setGenerating(false)
+                try client.post(#"{"text":"Next","target_lang":"ZH"}"#, close: true)
+            }
+            let wire = try await client.readUntilClose()
+            #expect(!wire.contains("408 Request Timeout"))
+            #expect(wire.contains("chat.completion.chunk") == (block != "content"))
+            #expect(wire.contains("data: [DONE]") == (block == "none" || block == "zero"))
+            #expect(wire.contains("total_tokens") == wire.contains("data: [DONE]"))
+            #expect(wire.contains("\r\n0\r\n\r\nHTTP/1.1 200") == (block == "none"))
+            try await eventually { await stats.snapshot().running == 0 }
+            #expect(await post(router, #"{"text":"Another","target_lang":"ZH"}"#).status == 200)
+        }
+    }
+
+    @Test func chatAuthStreamingAndRulesAreIsolatedFromDeepLX() async throws {
+        try await withHarness { store, llm, router, fake, _ in
+            let path = "/v1/chat/completions"
+            let id = LocalModel.builtin.id
+            let input = #"{"model":"\#(id)","messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"stream":true,"stream_options":{"include_usage":true}}"#
+            #expect(await post(router, input, path: path).status == 404)
+            try store.update { $0.chatEnabled = true; $0.chatAuth = true; $0.chatKey = "fixture" }
+            #expect(await post(router, input, path: path, authenticated: false).status == 401)
+            #expect(await post(router, input, path: path).status == 503)
+            llm.select(.llm)
+            try await eventually { llm.actual == .llm }
+            llm.selectStyle("formal")
+            let denied = HTTPRequest(method: "GET", path: "/v1/models", query: ["token": "fixture"],
+                                     headers: ["authorization": "DeepL-Auth-Key fixture"], body: Data())
+            #expect(await router.handle(denied).status == 401)
+            let stream = await post(router, input, path: path)
+            let frames = String(decoding: stream.body, as: UTF8.self)
+            #expect(stream.status == 200 && frames.contains("chat.completion.chunk") && frames.contains("Hi"))
+            #expect(frames.hasSuffix("data: [DONE]\n\n") && frames.contains("total_tokens"))
+            let translation = #"{"model":"\#(id):translate","messages":[{"role":"user","content":"old"},{"role":"developer","content":"context here"},{"role":"user","content":"new"}],"target_lang":"ZH"}"#
+            for _ in 0..<2 {
+                #expect(await post(router, translation, path: path).status == 200)
+            }
+            let prompts = await fake.prompts
+            #expect(prompts.count == 3 && prompts.first == "")
+            #expect(prompts[1].contains("context here") && prompts[1].contains("书面语") && prompts[1].hasSuffix("new"))
+            #expect(llm.cache.count == 0)
+            #expect(await post(router, #"{"text":"Hi","target_lang":"EN"}"#, authenticated: false).status == 200)
+        }
+    }
+
+    @Test(arguments: [0, 1])
+    func recheckRetainsPriorVerificationOnlyWhenWaiting(queueLimit: Int) async throws {
+        let suite = "self-test-queue.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let other = LocalModel(id: "fixture/unverified", revision: "other", assets: [], architecture: "qwen2")
+        defaults.set(try JSONEncoder().encode([other]), forKey: "translation.llm.models")
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        func controller() -> LLMController {
+            LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                          makeQueue: { _ in
+                              LLMQueue(stats: stats, queueLimit: queueLimit) { request, _ in try await fake.translate(request) }
+                          }, selfTestTimeout: .milliseconds(250))
+        }
+        let llm = controller()
+        let store = SettingsStore(defaults: defaults)
+        try store.update { $0.chatEnabled = true }
+        let handler = DeepLXHandler(store: store, llm: llm) { texts, _, _ in
+            texts.map { TranslationResult(text: "Apple:\($0)", detectedSourceCode: "EN") }
+        }
+        let router = Router(handler: handler, authGuard: AuthGuard())
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        let verified = llm.current
+        await fake.setGenerating(true)
+        let busy = Task { await post(router, #"{"text":"Busy","target_lang":"ZH"}"#) }
+        defer { busy.cancel() }
+        try await eventually { await fake.prompts.count == 1 }
+
+        llm.use(other)
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple && !llm.current.verified)
+        #expect(try decode(await post(router, #"{"text":"Check","target_lang":"ZH"}"#))["data"] as? String == "Apple:Check")
+        llm.use(verified)
+        try await eventually { !llm.busy }
+        #expect(await fake.selfTests == 1)
+        #expect(llm.actual == .llm && controller().current == verified)
+        guard case .failed(let message) = llm.phase else { Issue.record("Expected a retry option"); return }
+        #expect(message.contains("重试"))
+        let list = HTTPRequest(method: "GET", path: "/v1/models", query: [:], headers: [:], body: Data())
+        let models = try #require(try decode(await router.handle(list))["data"] as? [[String: Any]])
+        #expect(models.compactMap { $0["id"] as? String } == verified.apiIDs)
+        await fake.setGenerating(false)
+        #expect(await busy.value.status == 200)
+        let chat = #"{"model":"\#(verified.id)","messages":[{"role":"user","content":"Hi"}]}"#
+        #expect(await post(router, chat, path: "/v1/chat/completions").status == 200)
+        #expect(try decode(await post(router, #"{"text":"Check","target_lang":"ZH"}"#))["data"] as? String == "译：Check")
+        llm.resume()
+        try await eventually { llm.phase == .ready }
+        #expect(await fake.selfTests == 2)
+
+        // 自检已得到执行槽，生成阶段耗尽总时限应撤销旧验证。
+        await fake.setTesting(true)
+        llm.use(verified)
+        try await eventually { !llm.busy }
+        #expect(await fake.selfTests == 3)
+        #expect(llm.actual == .apple && llm.exposed.isEmpty)
+        #expect(!controller().current.verified && !llm.current.translates)
+        #expect(await post(router, chat, path: "/v1/chat/completions").status == 503)
+    }
+
+    @Test func installedModelRecheckUpdatesBothCapabilitiesAndPersistsFailure() async throws {
+        let suite = "recheck.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stats = ServerStats()
+        let fake = FakeWorker()
+        func controller() -> LLMController {
+            LLMController(stats: stats, defaults: defaults, prepare: { _ in URL.temporaryDirectory },
+                          makeQueue: { _ in LLMQueue(stats: stats) { request, _ in try await fake.translate(request) } })
+        }
+        let llm = controller()
+        let store = SettingsStore(defaults: defaults)
+        try store.update { $0.chatEnabled = true }
+        let handler = DeepLXHandler(store: store, llm: llm) { _, _, _ in [] }
+        let router = Router(handler: handler, authGuard: AuthGuard())
+        let id = LocalModel.builtin.id
+        func listed() async throws -> [String] {
+            let request = HTTPRequest(method: "GET", path: "/v1/models", query: [:], headers: [:], body: Data())
+            let body = try decode(await router.handle(request))
+            return try #require(body["data"] as? [[String: Any]]).compactMap { $0["id"] as? String }
+        }
+        func direct(_ name: String) async -> Int {
+            let body = #"{"model":"\#(name)","messages":[{"role":"user","content":"Hi"}]}"#
+            return await post(router, body, path: "/v1/chat/completions").status
+        }
+
+        llm.select(.llm)
+        try await eventually { llm.actual == .llm }
+        #expect(try await listed() == [id, id + ":translate"])
+        await fake.setTesting(true)
+        llm.use(llm.current)
+        try await eventually { await fake.selfTests == 2 }
+        #expect(try await listed().isEmpty)
+        #expect(await direct(id) == 503)
+        llm.pause()
+        #expect(controller().current.translates && llm.current.verified)
+
+        await fake.setSelfTestReply(.init(stop: .failure))
+        await fake.setTesting(false)
+        llm.resume()
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple)
+        #expect(try await listed().isEmpty)
+        #expect(await direct(id) == 503)
+        #expect(await direct(id + ":translate") == 503)
+        let saved = controller().current
+        #expect(!saved.verified && !saved.translates)
+
+        await fake.setSelfTestReply(.init(text: "Good morning", stop: .end))
+        llm.resume()
+        try await eventually { !llm.busy }
+        #expect(llm.actual == .apple)
+        #expect(try await listed() == [id])
+        #expect(await direct(id) == 200)
+        #expect(await direct(id + ":translate") == 503)
+
+        await fake.setSelfTestReply(.init(text: "早上好", stop: .end))
+        llm.resume()
+        try await eventually { llm.actual == .llm }
+        #expect(try await listed() == [id, id + ":translate"])
+        #expect(controller().current.translates)
+    }
+
+    #if arch(arm64)
+    private func stage(_ store: LLMModelStore, _ text: String) throws {
+        try FileManager.default.createDirectory(at: store.staging, withIntermediateDirectories: true)
+        try Data(text.utf8).write(to: store.staging.appending(path: "model.safetensors"))
+    }
+
+    private func withModelFiles(
+        _ test: @MainActor (LLMModelStore, UserDefaults, FakeWorker, @MainActor () -> LLMController) async throws -> Void
+    ) async throws {
+        let suite = "models.\(UUID())"
+        let root = URL.temporaryDirectory.appending(path: suite)
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: root) }
+        let assets: [LLMModelStore.Asset] = [.init(name: "model.safetensors", bytes: 3, sha256: nil)]
+        let store = LLMModelStore(root: root, assets: assets)
+        let fake = FakeWorker()
+        try await test(store, defaults, fake) {
+            let stats = ServerStats()
+            return LLMController(stats: stats, defaults: defaults, modelStore: store, makeQueue: { _ in
+                LLMQueue(stats: stats) { request, _ in try await fake.translate(request) }
+            })
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func stalledEndFrameAllowsReplacementAndDeletion(translate: Bool) async throws {
+        try await withModelFiles { store, defaults, _, controller in
+            let llm = controller()
+            let settings = SettingsStore(defaults: defaults)
+            try settings.update { $0.chatEnabled = true }
+            let handler = DeepLXHandler(store: settings, llm: llm) { _, _, _ in [] }
+            let router = Router(handler: handler, authGuard: AuthGuard())
+            llm.select(.llm)
+            try stage(store, "old")
+            llm.download(.builtin)
+            try await eventually { llm.actual == .llm }
+            let request = try streamRequest("Hello", translate: translate)
+            let end = PausedStream()
+            let task = Task {
+                await router.handle(request, stream: { data in
+                    if data.range(of: Data("data: [DONE]".utf8)) != nil { try await end.write(data) }
+                })
+            }
+            defer { task.cancel() }
+            try await eventually { end.active == 1 }
+            try stage(store, "new")
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("new".utf8))
+            #expect(await router.handle(request).status == 200)
+            llm.deleteModel()
+            try await eventually { llm.phase == .removed }
+            #expect(!store.isInstalled && end.active == 1)
+            end.paused = false
+            #expect(await task.value.status == 200)
+        }
+    }
+
+    @Test func deletedModelResumesNewRevisionAfterRestart() async throws {
+        try await withModelFiles { store, _, fake, controller in
+            let id = "fixture/versioned"
+            let a = LocalModel(id: id, revision: "A", assets: [.init(name: "model.safetensors", bytes: 3, sha256: nil)],
+                               architecture: "qwen2")
+            let b = LocalModel(id: id, revision: "B", assets: [.init(name: "model.safetensors", bytes: 6, sha256: nil)],
+                               architecture: "qwen3")
+            let llm = controller()
+            llm.select(.llm)
+            try stage(a.store(in: store), "old")
+            llm.download(a)
+            try await eventually { !llm.busy }
+            let installed = try #require(llm.exposed.first { $0.id == id })
+            try stage(b.store(in: store), "failed")
+            await fake.setFailing(true)
+            llm.download(b)
+            try await eventually { !llm.busy }
+            #expect(controller().exposed == [installed])
+            #expect(llm.hasPartial(b))
+            await fake.setFailing(false)
+            llm.deleteModel(installed)
+            try await eventually { !llm.busy }
+            #expect(llm.installed.isEmpty)
+
+            // 用本地片段模拟暂停与续传，全程不连接外部仓库。
+            try stage(b.store(in: store), "new")
+            llm.download(b)
+            llm.pause()
+            let restored = controller()
+            restored.restoreSelection()
+            let pending = try #require(restored.models.first { $0.id == id })
+            try #require(pending == b && restored.hasPartial(pending))
+            #expect(restored.exposed.isEmpty)
+            let file = pending.store(in: store).staging.appending(path: "model.safetensors")
+            let handle = try FileHandle(forWritingTo: file)
+            #expect(try handle.seekToEnd() == 3)
+            try handle.write(contentsOf: Data("est".utf8))
+            try handle.close()
+            restored.download(pending)
+            try await eventually { !restored.busy }
+            #expect(restored.exposed.first?.revision == "B")
+            #expect(!restored.hasPartial(b))
+            #expect(try Data(contentsOf: restored.directory(b).appending(path: "model.safetensors")) == Data("newest".utf8))
+        }
+    }
+
+    @Test func manualDownloadActivationReplacementAndNamedModel() async throws {
+        try await withModelFiles { store, defaults, fake, controller in
+            let llm = controller()
+            let other = LocalModel(id: "fixture/second", revision: "other-version",
+                                   assets: [.init(name: "model.safetensors", bytes: 3, sha256: nil)], architecture: "qwen2")
+            let settings = SettingsStore(defaults: defaults)
+            try settings.update { $0.chatEnabled = true }
+            let handler = DeepLXHandler(store: settings, llm: llm) { _,_,_ in [] }
+            let router = Router(handler: handler, authGuard: AuthGuard())
+            llm.select(.llm)
+            #expect(llm.phase == .removed && llm.actual == .apple)
+            #expect(!FileManager.default.fileExists(atPath: store.staging.path))
+            try stage(store, "abc")
+            llm.download(.builtin)
+            try await eventually { llm.actual == .llm }
+            try stage(other.store(in: store), "def")
+            llm.download(other)
+            try await eventually { !llm.busy }
+            #expect(llm.exposed.count == 2)
+            let body = #"{"model":"fixture/second","messages":[{"role":"user","content":"Hi"}]}"#
+            #expect(await post(router, body, path: "/v1/chat/completions").status == 200)
+            #expect(await fake.directories.last == other.store(in: store).installed)
+            #expect(llm.defaultID == LocalModel.builtin.id)
+            llm.use(other)
+            try await eventually { llm.actual == .llm }
+            #expect(llm.current.id == other.id)
+            llm.use(.builtin)
+            try await eventually { llm.actual == .llm }
+            try stage(store, "bad")
+            await fake.setFailing(true)
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(llm.actual == .llm)
+            #expect(llm.exposed.contains(llm.current) && llm.current.translates)
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("abc".utf8))
+            await fake.setFailing(false)
+            try stage(store, "new")
+            llm.download(llm.current)
+            try await eventually { !llm.busy }
+            #expect(llm.phase == .ready)
+            #expect(try Data(contentsOf: store.installed.appending(path: "model.safetensors")) == Data("new".utf8))
+            llm.deleteModel(other)
+            try await eventually { !llm.busy }
+            #expect(llm.installed.count == 1)
+            llm.deleteModel()
+            try await eventually { llm.phase == .removed }
+            #expect(llm.actual == .apple)
+        }
+    }
+    #endif
 
     private func segment(_ text: String) throws -> LLMFormat.Segment? {
         try LLMFormat.split(text).compactMap { if case .text(let segment) = $0 { segment } else { nil } }.first
@@ -945,7 +1639,29 @@ struct LLMMTTests {
     }
 }
 
+@MainActor
+private final class PausedStream {
+    var paused = true
+    var frames: [Data] = []
+    var active = 0
+    var peak = 0
+
+    func write(_ data: Data) async throws {
+        active += 1
+        defer { active -= 1 }
+        peak = max(peak, active)
+        frames.append(data)
+        while paused { try await Task.sleep(for: .milliseconds(5)) }
+    }
+}
+
 private actor FakeWorker {
+    private var testing = false
+    private var selfTestReply = LLMWorkerReply(text: "早上好。", stop: .end)
+    func setTesting(_ value: Bool) { testing = value }
+    func setSelfTestReply(_ reply: LLMWorkerReply) { selfTestReply = reply }
+
+    var directories = [URL]()
     var preparations = 0
     var selfTests = 0
     var prompts: [String] = []
@@ -975,12 +1691,19 @@ private actor FakeWorker {
     }
 
     func translate(_ request: LLMWorkerRequest) async throws -> LLMWorkerReply {
+        if let directory = request.directory { directories.append(directory) }
         if request.prompt.hasSuffix("Good morning.") {
+            if failing && request.directory?.lastPathComponent.hasSuffix(".partial") == true { return .init(stop: .failure) }
             selfTests += 1
-            return LLMWorkerReply(text: "早上好。", stop: .end)
+            while testing { try await Task.sleep(for: .milliseconds(2)) }
+            return selfTestReply
         }
         prompts.append(request.prompt)
         greedy.append(request.greedy)
+        if let text = request.messages?.last?.content {
+            try await request.onDelta?(text)
+            return .init(text: text, stop: .end, inputTokens: 1, outputTokens: 1)
+        }
         do {
             while generating { try await Task.sleep(for: .milliseconds(2)) }
         } catch {

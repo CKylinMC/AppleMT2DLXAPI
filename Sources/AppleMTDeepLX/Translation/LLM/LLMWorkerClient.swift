@@ -2,6 +2,10 @@ import Foundation
 
 /// LLMMT 的独立推理进程。取消请求时等到进程退出，单并发槽位才可供下一笔使用。
 actor LLMWorkerClient {
+    static var executableURL: URL {
+        Bundle.main.bundleURL.appending(path: "Contents/Helpers/LLMMTWorker.app/Contents/MacOS/LLMMTWorker")
+    }
+
     private struct Child {
         let id: UUID
         let process: Process
@@ -11,15 +15,17 @@ actor LLMWorkerClient {
 
     private struct Pending {
         let id: UUID
+        let onDelta: TextSink?
         let reply: CheckedContinuation<LLMWorkerReply, any Error>
         var data = Data()
         var error: (any Error)?
     }
 
     private let executable: URL
-    private let model: URL
+    private var model: URL
     private var child: Child?
     private var pending: Pending?
+    private var sendingDelta: Task<Void, Error>?
     private var exitWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(executable: URL, model: URL) {
@@ -28,16 +34,20 @@ actor LLMWorkerClient {
     }
 
     func generate(_ request: LLMWorkerRequest, _ execution: LLMQueue.Execution) async throws -> LLMWorkerReply {
+        if let directory = request.directory, directory != model {
+            await unload()
+            model = directory
+        }
         if child?.closing == true { await waitForExit() }
         try execution.check()
         guard pending == nil else { throw Self.workerError }
-        if request.prompt.utf8.count > 24_576 { return LLMWorkerReply(stop: .inputTooLong) }
+        if request.prompt.utf8.count + (request.messages ?? []).reduce(0, { $0 + $1.content.utf8.count }) > 24_576 { return LLMWorkerReply(stop: .inputTooLong) }
         let child = try child ?? launch()
         let requestID = UUID()
         let data = try JSONEncoder().encode(request) + Data([10])
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                pending = Pending(id: requestID, reply: continuation)
+                pending = Pending(id: requestID, onDelta: request.onDelta, reply: continuation)
                 Task.detached { [input = child.input] in
                     do {
                         try execution.check()
@@ -100,31 +110,46 @@ actor LLMWorkerClient {
             outputEvents.finish()
         }
         Task {
-            for await bytes in stream { receive(bytes, childID: id) }
+            for await bytes in stream { await receive(bytes, childID: id) }
             didExit(id: id)
         }
         return started
     }
 
-    private func receive(_ data: Data, childID: UUID) {
+    private func receive(_ data: Data, childID: UUID) async {
         guard child?.id == childID, child?.closing == false, var frame = pending else { return }
         frame.data.append(data)
         guard frame.data.count <= 64 * 1024 else {
             cancel(id: frame.id, error: Self.workerError)
             return
         }
-        if let newline = frame.data.firstIndex(of: 10) {
+        while let newline = frame.data.firstIndex(of: 10) {
             guard let response = try? JSONDecoder().decode(
                 LLMWorkerReply.self, from: frame.data.prefix(upTo: newline))
             else {
                 cancel(id: frame.id, error: Self.workerError)
                 return
             }
-            pending = nil
-            frame.reply.resume(returning: response)
-        } else {
-            pending = frame
+            if let delta = response.delta {
+                if let send = frame.onDelta {
+                    // 读取管道的任务跨请求存活；只取消当前发送，仍等子进程退出再释放槽位。
+                    let write = Task { try await send(delta) }
+                    sendingDelta = write
+                    defer { sendingDelta = nil }
+                    do { try await write.value } catch {
+                        if child?.closing == false { cancel(id: frame.id, error: error) }
+                        return
+                    }
+                    guard child?.closing == false else { return }
+                }
+                frame.data.removeSubrange(...newline)
+            } else {
+                pending = nil
+                frame.reply.resume(returning: response)
+                return
+            }
         }
+        pending = frame
     }
 
     private func cancel(id: UUID, error: any Error) {
@@ -136,6 +161,7 @@ actor LLMWorkerClient {
     private func stop() {
         guard child?.closing == false else { return }
         child?.closing = true
+        sendingDelta?.cancel()
         if let process = child?.process, process.isRunning { process.terminate() }
     }
 

@@ -3,10 +3,10 @@ import Foundation
 import os
 
 struct LLMModelStore: Sendable {
-    struct Asset: Sendable {
+    struct Asset: Codable, Equatable, Sendable {
         let name: String
         let bytes: Int64
-        let sha256: String
+        let sha256: String?
     }
 
     enum Progress: Equatable, Sendable {
@@ -28,7 +28,7 @@ struct LLMModelStore: Sendable {
 
     static let revision = "9a31fdceabdabf7f4d36a4f7e2f2cf01a4bfe881"
     static let source = URL(string: "https://huggingface.co/PageEcho/Hy-MT3-1.8B-MLX-4bit")!
-    private static let manifest: [Asset] = [
+    static let manifest: [Asset] = [
         .init(name: "config.json", bytes: 1688,
               sha256: "3f660a83f094be53064f62a9dadca6a32e65fc4259a74ab92a241c57522ce289"),
         .init(name: "generation_config.json", bytes: 221,
@@ -46,29 +46,38 @@ struct LLMModelStore: Sendable {
     ]
 
     let root: URL
+    let version: String
     private let assets: [Asset]
     private let downloadBase: URL
 
     init(
         root: URL = URL.applicationSupportDirectory.appending(path: "AppleMTDeepLX/Models", directoryHint: .isDirectory),
         assets: [Asset]? = nil,
-        downloadBase: URL? = nil
+        downloadBase: URL? = nil, version: String = Self.revision
     ) {
         self.root = root
+        self.version = version
         self.assets = assets ?? Self.manifest
         self.downloadBase = downloadBase ?? Self.source.appending(path: "resolve/\(Self.revision)")
     }
 
-    var installed: URL { root.appending(path: Self.revision, directoryHint: .isDirectory) }
-    var staging: URL { root.appending(path: ".\(Self.revision).partial", directoryHint: .isDirectory) }
+    var installed: URL { root.appending(path: version, directoryHint: .isDirectory) }
+    var staging: URL { root.appending(path: ".\(version).partial", directoryHint: .isDirectory) }
+
+    var isInstalled: Bool {
+        assets.allSatisfy { byteCount(installed.appending(path: $0.name)) == $0.bytes }
+    }
 
     func prepare(progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
+        if isInstalled { return installed }
+        try await stage(progress: progress)
+        try install()
+        return installed
+    }
+
+    func stage(progress: @escaping @Sendable (Progress) -> Void) async throws {
         try Task.checkCancellation()
         let fm = FileManager.default
-        // 目录通过下方完整校验后才可见。离线启动只需核对清单和大小，自检负责实际加载。
-        if assets.allSatisfy({ byteCount(installed.appending(path: $0.name)) == $0.bytes }) {
-            return installed
-        }
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
 
         let total = assets.reduce(Int64(0)) { $0 + $1.bytes }
@@ -109,12 +118,20 @@ struct LLMModelStore: Sendable {
             }
         }
         try Task.checkCancellation()
+    }
+
+    func install() throws {
+        try Task.checkCancellation()
+        let fm = FileManager.default
         if fm.fileExists(atPath: installed.path) {
             _ = try fm.replaceItemAt(installed, withItemAt: staging)
         } else {
             try fm.moveItem(at: staging, to: installed)
         }
-        return installed
+    }
+
+    func removePartial() throws {
+        if FileManager.default.fileExists(atPath: staging.path) { try FileManager.default.removeItem(at: staging) }
     }
 
     func remove() throws {
@@ -130,6 +147,7 @@ struct LLMModelStore: Sendable {
 
     private func verify(_ url: URL, asset: Asset) throws -> Bool {
         guard byteCount(url) == asset.bytes else { return false }
+        guard let expected = asset.sha256 else { return true }
         let file = try FileHandle(forReadingFrom: url)
         defer { try? file.close() }
         var digest = SHA256()
@@ -137,7 +155,7 @@ struct LLMModelStore: Sendable {
             try Task.checkCancellation()
             digest.update(data: batch)
         }
-        return digest.finalize().map { String(format: "%02x", $0) }.joined() == asset.sha256
+        return digest.finalize().map { String(format: "%02x", $0) }.joined() == expected
     }
 }
 

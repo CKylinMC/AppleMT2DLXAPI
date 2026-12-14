@@ -13,9 +13,9 @@ final class DeepLXHandler: Sendable {
     typealias Translate = @Sendable ([String], Locale.Language, Locale.Language) async throws -> [TranslationResult]
 
     private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "DeepLX")
-    private let store: SettingsStore
+    let store: SettingsStore
     private let translate: Translate
-    private let llm: LLMController?
+    let llm: LLMController?
     private let applePreview: AppleMTPreview
 
     convenience init(scheduler: TranslationScheduler, store: SettingsStore, llm: LLMController) {
@@ -106,10 +106,10 @@ final class DeepLXHandler: Sendable {
 
     private struct RequestSnapshot: Sendable {
         let settings: AppSettings
-        let llm: LLMRequestContext?
+        var llm: LLMRequestContext?
     }
 
-    private struct InvalidRequest: LocalizedError {
+    struct InvalidRequest: LocalizedError {
         let message: String
         var errorDescription: String? { message }
     }
@@ -121,7 +121,7 @@ final class DeepLXHandler: Sendable {
     }
 
     private func release(_ snapshot: RequestSnapshot) {
-        if snapshot.llm != nil, let llm { Task { @MainActor in llm.release() } }
+        if let context = snapshot.llm, let llm { Task { @MainActor in llm.release(context.model.id) } }
     }
 
     struct TestOutput: Sendable {
@@ -131,11 +131,16 @@ final class DeepLXHandler: Sendable {
     }
 
     /// 本机设置页沿用实际引擎与语言决策；AppleMT 试译使用独占会话。
-    func testTranslation(text: String, source: String?, target: String?) async throws -> TestOutput {
+    func testTranslation(text: String, source: String?, target: String?, draft: LLMRules? = nil) async throws -> TestOutput {
         try Task.checkCancellation()
         guard !text.isEmpty else { throw InvalidRequest(message: "请输入待译文本。") }
-        let snapshot = await snapshot()
+        var snapshot = await snapshot()
         defer { release(snapshot) }
+        if let draft {
+            guard let model = snapshot.llm?.model else { throw InvalidRequest(message: "请先准备好 LLMMT 模型。") }
+            snapshot.llm?.rules = try draft.compiled()
+            snapshot.llm?.rules.generic = model.generic
+        }
         let (translation, echo) = try await runTranslation(
             texts: [text], sourceLang: source, targetLang: target, snapshot: snapshot, includeDiagnostics: true)
         try Task.checkCancellation()
@@ -229,9 +234,10 @@ final class DeepLXHandler: Sendable {
         return (LLMTranslation(results: results), targetEcho)
     }
 
-    private func runLLM(
+    func runLLM(
         texts: [String], sourceLang: String?, targetLang: String?, context: LLMRequestContext,
-        includeDiagnostics: Bool, monitor: Router.StartDisconnectMonitoring?
+        includeDiagnostics: Bool, monitor: Router.StartDisconnectMonitoring?,
+        allowCache: Bool = true, onPiece: TextSink? = nil
     ) async throws -> (LLMTranslation, String) {
         guard LanguageCodes.isValidSourceCode(sourceLang) else {
             throw InvalidRequest(message: "unsupported source_lang \"\(sourceLang ?? "")\"; \(LanguageCodes.validCodesMessage)")
@@ -254,18 +260,28 @@ final class DeepLXHandler: Sendable {
 
         try await monitor?()
         let modelSource = context.passExplicitSource ? source.flatMap(LLMLanguage.init(code:)) : nil
-        let translation = try await context.queue.submit(timing: context.timing, counted: !includeDiagnostics) { execution in
-            let documents = try texts.map {
-                try LLMPipeline.plan($0, explicitSource: source, target: target, checkCancellation: execution.check)
-            }
-            return try await LLMPipeline.translate(
-                documents, target: target, rules: context.rules, includeDiagnostics: includeDiagnostics,
-                modelSource: modelSource, checkCancellation: execution.check
-            ) { request in
-                try await context.queue.generate(request, execution)
+        let work: @Sendable () async throws -> LLMTranslation = {
+            try await context.queue.submit(timing: context.timing, counted: !includeDiagnostics) { execution in
+                let documents = try texts.map {
+                    try LLMPipeline.plan($0, explicitSource: source, target: target, terms: context.rules.terms,
+                                         checkCancellation: execution.check)
+                }
+                return try await LLMPipeline.translate(
+                    documents, target: target, rules: context.rules, includeDiagnostics: includeDiagnostics,
+                    modelSource: modelSource, checkCancellation: execution.check, onPiece: onPiece
+                ) { request in
+                    var directed = request
+                    directed.directory = context.directory
+                    return try await context.queue.generate(directed, execution)
+                }
             }
         }
-        return (translation, target.code)
+        if allowCache, !includeDiagnostics, let cache = context.cache {
+            let key = LLMCache.Key(generation: context.generation, model: context.model.id + "@" + context.model.revision,
+                                   source: source, target: target.code, texts: texts.map { Data($0.utf8) })
+            return (try await cache.resolve(key, timing: context.timing, work: work), target.code)
+        }
+        return (try await work(), target.code)
     }
 
     private static func containsLetter(_ text: String) -> Bool {

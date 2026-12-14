@@ -2,9 +2,11 @@ import Foundation
 import Network
 import os
 
-/// 单条 HTTP 连接的处理循环：串行收发、keep-alive、双超时防 slowloris。
+/// 单条 HTTP 连接的处理循环：串行收发、keep-alive、读取及流式写入超时。
 /// 所有可变状态仅在连接私有串行队列上访问。
 final class HTTPConnection: @unchecked Sendable {
+    typealias Send = @Sendable (Data, NWConnection.SendCompletion) -> Void
+
     /// 空闲连接超时（头部完成后）
     private static let idleTimeout: TimeInterval = 30
     /// 头部接收超时（防 slowloris 慢速攻击）
@@ -16,6 +18,8 @@ final class HTTPConnection: @unchecked Sendable {
 
     private let logger = Logger(subsystem: "in.ckyl.applemtdeeplx", category: "HTTPConn")
     private let connection: NWConnection
+    private let send: Send
+    private let streamWriteTimeout: TimeInterval
     private let router: Router
     private let queue = DispatchQueue(label: "in.ckyl.applemtdeeplx.http.connection")
     private let parser = HTTPRequestParser()
@@ -28,13 +32,19 @@ final class HTTPConnection: @unchecked Sendable {
     private var readState = ReadState.open
     private var monitoringDisconnect = false
     private var closed = false
+    private var streaming = false
+    private var pendingEvent: CheckedContinuation<Void, any Error>?
 
     init(
         connection: NWConnection,
         router: Router,
+        streamWriteTimeout: TimeInterval = 30,
+        send: Send? = nil,
         onClosed: @escaping @Sendable (HTTPConnection) -> Void
     ) {
         self.connection = connection
+        self.send = send ?? { connection.send(content: $0, completion: $1) }
+        self.streamWriteTimeout = streamWriteTimeout
         self.router = router
         self.onClosed = onClosed
     }
@@ -73,6 +83,8 @@ final class HTTPConnection: @unchecked Sendable {
 
     private func handleTimeout() {
         guard !closed else { return }
+        // SSE 响应已开始，超时只能关闭连接，并唤醒等待 contentProcessed 的发送者。
+        if streaming { teardown(); return }
         let response = HTTPResponse.json(
             status: 408,
             Data("{\"code\":408,\"message\":\"request timeout\"}".utf8))
@@ -151,7 +163,10 @@ final class HTTPConnection: @unchecked Sendable {
     private func handleRequest(_ request: HTTPRequest, keepAlive: Bool) {
         phase = .handling
         requestTask = Task { [router, weak self] in
-            let response = await router.handle(request) { [weak self] in
+            let response = await router.handle(request, stream: { [weak self] data in
+                guard let self else { throw CancellationError() }
+                try await self.writeEvent(data, keepAlive: keepAlive)
+            }) { [weak self] in
                 guard let self else { throw TranslationEngineError.timeout }
                 try await self.startDisconnectMonitoring()
             }
@@ -180,19 +195,71 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
+    /// 在首个有效增量到达前仍可返回普通 JSON 错误（排队超时、模型加载失败等）。
+    private func writeEvent(_ event: Data, keepAlive: Bool) async throws {
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, any Error>) in
+                queue.async { self.sendEvent(event, keepAlive: keepAlive, written: written) }
+            }
+        } onCancel: {
+            self.close()
+        }
+    }
+
+    private func sendEvent(_ event: Data, keepAlive: Bool, written: CheckedContinuation<Void, any Error>) {
+        guard !closed, phase == .handling else {
+            written.resume(throwing: CancellationError())
+            return
+        }
+        pendingEvent = written
+        var data = Data()
+        if !streaming {
+            streaming = true
+            let mode = keepAlive ? "keep-alive" : "close"
+            data.append(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: \(mode)\r\n\r\n".utf8))
+        }
+        data.append(Self.chunk(event))
+        writePayload(data) { connection in
+            connection.pendingEvent?.resume()
+            connection.pendingEvent = nil
+        }
+    }
+
+    private static func chunk(_ event: Data) -> Data {
+        Data("\(String(event.count, radix: 16))\r\n".utf8) + event + Data("\r\n".utf8)
+    }
+
     private func write(response: HTTPResponse, keepAlive: Bool) {
         guard !closed else { return }
+        // 队列可先返回超时。若客户端仍堵在上一帧，直接结束连接并唤醒发送者。
+        guard pendingEvent == nil else { teardown(); return }
+        let payload: Data
+        if streaming {
+            let error = response.status == 200 ? Data() :
+                Self.chunk(Data("data: ".utf8) + response.body + Data("\n\ndata: [DONE]\n\n".utf8))
+            payload = error + Data("0\r\n\r\n".utf8)
+        } else {
+            payload = response.serialized(keepAlive: keepAlive)
+        }
         phase = .writing
         monitoringDisconnect = false
-        let payload = response.serialized(keepAlive: keepAlive)
-        connection.send(content: payload, completion: .contentProcessed { [weak self] error in
+        writePayload(payload) { connection in
+            connection.streaming = false
+            guard keepAlive else { connection.teardown(); return }
+            connection.scheduleWatchdog(Self.idleTimeout)
+            connection.continueReading()
+        }
+    }
+
+    /// 每次写入独立计时，覆盖最后的 HTTP 零长度分块，生成下一段期间不计时。
+    private func writePayload(_ data: Data, onSuccess: @escaping @Sendable (HTTPConnection) -> Void) {
+        if streaming { scheduleWatchdog(streamWriteTimeout) }
+        send(data, .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }
-            if error != nil || !keepAlive {
-                self.teardown()
-            } else {
-                self.scheduleWatchdog(Self.idleTimeout)
-                self.continueReading()
-            }
+            if self.streaming { self.watchdog?.cancel() }
+            guard error == nil else { self.teardown(); return }
+            onSuccess(self)
         })
     }
 
@@ -201,6 +268,8 @@ final class HTTPConnection: @unchecked Sendable {
         closed = true
         watchdog?.cancel()
         watchdog = nil
+        pendingEvent?.resume(throwing: CancellationError())
+        pendingEvent = nil
         requestTask?.cancel()
         requestTask = nil
         connection.stateUpdateHandler = nil

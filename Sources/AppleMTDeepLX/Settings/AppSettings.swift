@@ -16,6 +16,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     var timeoutSeconds: Double = 10
     var authEnabled: Bool = false
     var apiKey: String = ""
+    var chatEnabled = false
+    var chatAuth = false
+    var chatKey = ""
     /// true 监听 0.0.0.0（局域网可访问）；false 仅本机回环
     var allowLAN: Bool = false
 
@@ -41,7 +44,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         case port
         case maxConcurrency
         case timeoutSeconds
-        case apiKey
+        case apiKey, chatKey
         case defaultSourceLanguage
         case defaultTargetLanguage
         case enabledLanguages
@@ -66,6 +69,7 @@ struct AppSettings: Codable, Equatable, Sendable {
         if !(1...60).contains(timeoutSeconds) { issues[.timeoutSeconds] = .timeoutOutOfRange }
         if authEnabled && apiKey.trimmingCharacters(in: .whitespaces).isEmpty { issues[.apiKey] = .apiKeyEmpty }
 
+        if chatAuth && chatKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { issues[.chatKey] = .apiKeyEmpty }
         // 语言策略：默认语言码必须合法，且启用列表非空时须包含在列表内
         let policy = LanguagePolicy(settings: self)
         if defaultSourceCode != nil && policy.defaultSourceCode == nil {
@@ -127,6 +131,9 @@ extension AppSettings {
         timeoutSeconds = try container.decode(Double.self, forKey: .timeoutSeconds)
         authEnabled = try container.decode(Bool.self, forKey: .authEnabled)
         apiKey = try container.decode(String.self, forKey: .apiKey)
+        chatEnabled = try container.decodeIfPresent(Bool.self, forKey: .chatEnabled) ?? false
+        chatAuth = try container.decodeIfPresent(Bool.self, forKey: .chatAuth) ?? false
+        chatKey = try container.decodeIfPresent(String.self, forKey: .chatKey) ?? ""
         allowLAN = try container.decode(Bool.self, forKey: .allowLAN)
         enabledLanguages = try container.decodeIfPresent(Set<String>.self, forKey: .enabledLanguages) ?? []
         defaultSourceCode = try container.decodeIfPresent(String.self, forKey: .defaultSourceCode)

@@ -7,7 +7,7 @@ actor LLMQueue {
     typealias Work = @Sendable (Execution) async throws -> LLMTranslation
     typealias Generate = @Sendable (LLMWorkerRequest, Execution) async throws -> LLMWorkerReply
 
-    enum Timing: Sendable {
+    enum Timing: Hashable, Sendable {
         case translation(wait: Duration, execution: Duration)
         case total(Duration) // 模型自检沿用整笔时限
     }
@@ -88,8 +88,12 @@ actor LLMQueue {
         let waitDeadline = ContinuousClock.now + waitLimit
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { reply in
-                if cancelled.withLock({ $0 }) || waitDeadline <= .now {
+                if cancelled.withLock({ $0 }) {
                     reply.resume(throwing: TranslationEngineError.timeout)
+                    return
+                }
+                if waitDeadline <= .now {
+                    reply.resume(throwing: TranslationEngineError.queueTimeout)
                     return
                 }
                 if active != nil, queue.count >= queueLimit {
@@ -99,7 +103,7 @@ actor LLMQueue {
                 }
                 let waitTimer = Task {
                     do { try await ContinuousClock().sleep(until: waitDeadline) } catch { return }
-                    cancelWaiting(id: id)
+                    cancelWaiting(id: id, error: .queueTimeout)
                 }
                 queue.append(Job(id: id, waitDeadline: waitDeadline, executionLimit: executionLimit,
                                  cancelled: cancelled, counted: counted, work: work, reply: reply, waitTimer: waitTimer))
@@ -135,6 +139,10 @@ actor LLMQueue {
     }
 
     /// 删除模型前调用，提交方此时已停止接收新请求。
+    func unloadWhenIdle() async {
+        if active == nil { await unload() } else { requestUnload() }
+    }
+
     func drainAndUnload() async {
         while let task = active?.task { await task.value }
         await unload()
@@ -145,8 +153,12 @@ actor LLMQueue {
             while !queue.isEmpty {
                 let job = queue.removeFirst()
                 let started = ContinuousClock.now
-                if job.waitDeadline <= started || job.cancelled.withLock({ $0 }) {
+                if job.cancelled.withLock({ $0 }) {
                     complete(job, .failure(TranslationEngineError.timeout))
+                    continue
+                }
+                if job.waitDeadline <= started {
+                    complete(job, .failure(TranslationEngineError.queueTimeout))
                     continue
                 }
                 job.waitTimer.cancel()
@@ -194,15 +206,15 @@ actor LLMQueue {
     }
 
     @discardableResult
-    private func cancelWaiting(id: UUID) -> Bool {
+    private func cancelWaiting(id: UUID, error: TranslationEngineError) -> Bool {
         guard let index = queue.firstIndex(where: { $0.id == id }) else { return false }
-        complete(queue.remove(at: index), .failure(TranslationEngineError.timeout))
+        complete(queue.remove(at: index), .failure(error))
         pump()
         return true
     }
 
     private func cancelRequest(id: UUID) {
-        if !cancelWaiting(id: id) { cancelActive(id: id, error: .timeout) }
+        if !cancelWaiting(id: id, error: .timeout) { cancelActive(id: id, error: .timeout) }
     }
 
     private func cancelActive(id: UUID, error: TranslationEngineError) {

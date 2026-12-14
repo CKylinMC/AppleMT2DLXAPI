@@ -4,13 +4,16 @@ struct LLMSettingsSections: View {
     @Bindable var controller: LLMController
     let handler: DeepLXHandler
 
-    @State private var confirmDelete = false
-    @State private var showRules = false
+    @Environment(SettingsWindowController.self) private var window
+    @State private var showBrowser = false
     @State private var showTest = false
 
     var body: some View {
         model
         Section("语言和规则") {
+            Picker("翻译风格", selection: Binding(get: { controller.rules.style.id }, set: controller.selectStyle)) {
+                ForEach(controller.rules.allStyles) { Text($0.name).tag($0.id) }
+            }.disabled(controller.ruleLoadIssue != nil)
             LabeledContent("默认输出", value: controller.systemTarget.map {
                 "系统语言（\(LanguageCodes.displayName(for: $0.code) == $0.code ? $0.name : LanguageCodes.displayName(for: $0.code))）"
             } ?? "请在客户端指定目标语")
@@ -20,11 +23,26 @@ struct LLMSettingsSections: View {
                     .foregroundStyle(.secondary)
             }
             HStack {
-                Button("编辑规则…") { showRules = true }
+                Button("风格与规则…") { window.showRules = true }
                 Button("测试翻译…") { showTest = true }
             }
             if let error = controller.ruleLoadIssue {
                 Text(error).font(.footnote).foregroundStyle(.red)
+            }
+        }
+        Section("翻译缓存") {
+            Toggle("缓存 DeepLX 翻译结果", isOn: $controller.cacheEnabled)
+            if controller.cacheEnabled {
+                let cache = controller.cache
+                LabeledContent("有效期", value: "2 小时 · 退出即清空")
+                LabeledContent("已缓存", value: "\(cache.count) 条 · \(bytes(Int64(cache.bytes))) / 64 MiB")
+                HStack {
+                    Text("缓存命中率")
+                    Spacer()
+                    Text(cache.requests == 0 ? "—" : (Double(cache.hits) / Double(cache.requests)).formatted(.percent.precision(.fractionLength(1))))
+                        .foregroundStyle(.secondary)
+                    Button("清空缓存") { cache.clear() }
+                }
             }
         }
         Section("翻译队列") {
@@ -36,8 +54,8 @@ struct LLMSettingsSections: View {
             Text("执行时限从出队起算，含预处理、模型载入和重试。空闲 30 秒后卸载模型。")
                 .font(.footnote).foregroundStyle(.secondary)
         }
-        .sheet(isPresented: $showRules) {
-            LLMRulesEditor(rules: controller.rules, save: controller.saveRules)
+        .sheet(isPresented: $showBrowser) {
+            ModelBrowser(controller: controller)
         }
         .sheet(isPresented: $showTest) {
             LLMTestView(controller: controller, handler: handler)
@@ -46,65 +64,25 @@ struct LLMSettingsSections: View {
 
     private var model: some View {
         Section("本地模型") {
-            LabeledContent("模型", value: "Hy-MT3 1.8B · MLX 4-bit")
-            switch controller.phase {
-            case .inactive, .checking:
-                status("正在检查本地模型…")
-            case .downloading(let received, let total):
-                ProgressView(value: Double(received), total: Double(total)) {
-                    Text("正在下载模型")
-                } currentValueLabel: {
-                    Text("\(bytes(received)) / \(bytes(total))")
-                        .monospacedDigit()
-                }
-            case .verifying:
-                status("正在校验模型文件…")
-            case .testing:
-                status("正在测试模型…")
-            case .ready:
-                LabeledContent("状态", value: "模型已就绪")
-            case .paused:
-                LabeledContent("状态", value: "准备已暂停")
-            case .failed(let message):
-                Text(message).foregroundStyle(.red).font(.callout)
-            case .removing:
-                status("正在结束已有翻译并删除模型…")
-            case .removed:
-                LabeledContent("状态", value: "模型已删除")
+            let item = controller.current
+            LabeledContent("默认模型") {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                if item.id == LocalModel.builtin.id { Text("推荐").font(.caption).foregroundStyle(Color.accentColor) }
             }
+            ModelProgress(controller: controller)
             HStack {
-                if controller.phase.isPreparing {
-                    Button("暂停") { controller.pause() }
-                    Button("取消") { controller.select(.apple) }
-                } else {
-                    switch controller.phase {
-                    case .paused: Button("继续准备") { controller.resume() }
-                    case .failed: Button("重试") { controller.resume() }
-                    case .removed: Button("下载模型") { controller.resume() }
-                    default: EmptyView()
-                    }
+                if !controller.busy && !controller.isInstalled(item) && controller.phase != .paused {
+                    Button("下载模型 · \(bytes(item.size))") { controller.download(item) }
+                        .buttonStyle(.borderedProminent)
                 }
-                if !controller.phase.isPreparing && controller.phase != .removed && controller.phase != .removing {
-                    Button("删除模型…", role: .destructive) { confirmDelete = true }
-                }
+                Button("浏览和管理模型…") { showBrowser = true }
                 Spacer()
-                Link("模型来源", destination: LLMModelStore.source.appending(path: "tree/\(LLMModelStore.revision)"))
+                if item.id != LocalModel.builtin.id {
+                    Button("恢复内置模型") { controller.use(.builtin) }.disabled(controller.busy)
+                }
             }
-            Text("下载约 1 GB。推理使用额外的统一内存，译文处理全程在此 Mac 完成。")
+            Text("模型下载后可离线使用。准备期间由当前可用引擎继续服务。")
                 .font(.footnote).foregroundStyle(.secondary)
-        }
-        .confirmationDialog("删除已下载的模型？", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("删除模型", role: .destructive) { controller.deleteModel() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("新请求会使用 AppleMT，已有翻译完成后释放模型空间。术语和提示词仍会保留。")
-        }
-    }
-
-    private func status(_ title: String) -> some View {
-        HStack(spacing: 10) {
-            ProgressView().controlSize(.small)
-            Text(title)
         }
     }
 
@@ -116,6 +94,7 @@ struct LLMSettingsSections: View {
 struct LLMTestView: View {
     let controller: LLMController
     let handler: DeepLXHandler
+    var draft: LLMRules? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var source = ""
@@ -126,7 +105,7 @@ struct LLMTestView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text("测试翻译").font(.title2.bold())
+                Text(draft == nil ? "测试翻译" : "试译 · 未保存的规则").font(.title2.bold())
                 Spacer()
                 Text("当前服务：\(controller.actual.rawValue)").foregroundStyle(.secondary)
             }
@@ -189,8 +168,8 @@ struct LLMTestView: View {
         let input = text
         let source = source.isEmpty ? nil : source
         let target = target.isEmpty ? nil : target
-        testRun.start { [handler] in
-            try await handler.testTranslation(text: input, source: source, target: target)
+        testRun.start { [handler, draft] in
+            try await handler.testTranslation(text: input, source: source, target: target, draft: draft)
         }
     }
 }
@@ -200,7 +179,7 @@ private struct DiagnosticDisclosure: View {
 
     var body: some View {
         DisclosureGroup("第 \(paragraph.id + 1) 段 · \(paragraph.route.rawValue) · \(paragraph.source.origin.rawValue)") {
-            Text(paragraph.original).textSelection(.enabled)
+            Text(highlight(paragraph.original, ranges: paragraph.hints.flatMap(\.ranges))).textSelection(.enabled)
             if paragraph.skippedMatching {
                 Text("本段超过 \(LLMRules.maxMatchLength) 个 UTF-16 单元，未匹配术语和条件规则。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -226,4 +205,14 @@ private struct DiagnosticDisclosure: View {
         let ranges = hint.ranges.map { "\($0.location)..<\($0.location + $0.length)" }
         return "命中范围（UTF-16）：" + ranges.joined(separator: "、")
     }
+}
+
+func highlight(_ text: String, ranges: [NSRange]) -> AttributedString {
+    var result = AttributedString(text)
+    for range in ranges {
+        if let sourceRange = Range(range, in: text), let span = Range(sourceRange, in: result) {
+            result[span].backgroundColor = Color.accentColor.opacity(0.22)
+        }
+    }
+    return result
 }

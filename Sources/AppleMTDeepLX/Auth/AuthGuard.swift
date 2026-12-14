@@ -30,6 +30,13 @@ struct AuthGuard: Sendable {
             DeepLXErrorResponse(code: 401, message: "invalid or missing access token"))
     }
 
+    func acceptsBearer(_ request: HTTPRequest, key: String) -> Bool {
+        guard let auth = request.header("authorization"), auth.lowercased().hasPrefix("bearer "), !key.isEmpty else {
+            return false
+        }
+        return constantTimeEquals(String(auth.dropFirst(7)), key)
+    }
+
     /// 常量时间比较，避免时序侧信道泄露密钥长度/前缀。
     private func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
         let lhsBytes = Array(lhs.utf8)
