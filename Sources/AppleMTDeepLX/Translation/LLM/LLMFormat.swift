@@ -35,6 +35,65 @@ enum LLMFormat {
             self.replacements = replacements
         }
 
+        var localOutput: String { parts.map(\.output).joined() }
+
+        /// 先在完整可译正文中匹配，避免跨标签、代码或占位符的匹配吞掉原有结构。
+        func protecting(_ terms: [LLMRules.Compiled.Term], source: String?, target: String)
+            -> (segment: Segment, hints: [LLMParagraphDiagnostic.Hint]) {
+            let rules = terms.filter {
+                $0.rule.preserve == true && $0.rule.languages.includesGlossary(source: source, target: target)
+            }
+            guard !rules.isEmpty, matchText.utf16.count <= LLMRules.maxMatchLength else { return (self, []) }
+            var occupied = IndexSet()
+            var offset = 0
+            for part in parts {
+                let end = offset + part.value.utf16.count
+                if part.locked { occupied.insert(integersIn: offset..<end) }
+                offset = end
+            }
+            var hints: [LLMParagraphDiagnostic.Hint] = []
+            var accepted: [NSRange] = []
+            for entry in rules {
+                let hits = entry.regex.matches(in: matchText, range: NSRange(location: 0, length: offset))
+                    .map(\.range).filter { range in
+                        let span = range.location..<NSMaxRange(range)
+                        guard !occupied.intersects(integersIn: span), Range(range, in: original) != nil else { return false }
+                        occupied.insert(integersIn: span)
+                        return true
+                    }
+                if !hits.isEmpty {
+                    accepted += hits
+                    hints.append(.init(id: entry.rule.id.uuidString, label: "原样保护 · \(entry.rule.expression)",
+                                       content: "已保护 \(hits.count) 处", ranges: hits, included: true))
+                }
+            }
+            guard !accepted.isEmpty else { return (self, []) }
+            var ranges = accepted.sorted { $0.location < $1.location }[...]
+            var result: [Atom] = []
+            offset = 0
+            for part in parts {
+                let end = offset + part.value.utf16.count
+                defer { offset = end }
+                guard !part.locked, let first = ranges.first, first.location < end else {
+                    result.append(part)
+                    continue
+                }
+                let text = part.value as NSString
+                var cursor = 0
+                while let range = ranges.first, range.location < end {
+                    let start = range.location - offset
+                    if start > cursor {
+                        result.append(.init(value: text.substring(with: NSRange(location: cursor, length: start - cursor)), kind: .text))
+                    }
+                    result.append(.init(value: text.substring(with: NSRange(location: start, length: range.length)), kind: .locked))
+                    cursor = start + range.length
+                    ranges.removeFirst()
+                }
+                if cursor < text.length { result.append(.init(value: text.substring(from: cursor), kind: .text)) }
+            }
+            return (Segment(parts: result), hints)
+        }
+
         func converted(to script: ChineseScript) throws -> (text: String, changedProse: Bool) {
             var changedProse = false
             let text = try parts.map { part in

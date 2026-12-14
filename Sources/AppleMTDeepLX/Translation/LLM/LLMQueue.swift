@@ -135,6 +135,10 @@ actor LLMQueue {
     }
 
     /// 删除模型前调用，提交方此时已停止接收新请求。
+    func unloadWhenIdle() async {
+        if active == nil { await unload() } else { requestUnload() }
+    }
+
     func drainAndUnload() async {
         while let task = active?.task { await task.value }
         await unload()

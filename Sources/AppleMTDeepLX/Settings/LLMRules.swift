@@ -13,6 +13,12 @@ struct LLMRules: Codable, Equatable, Sendable {
     var conditionsEnabled = true
     var conditions: [ConditionRule] = []
 
+    // 2.0 的规则 JSON 缺省风格、保留模式和条件匹配选项。
+    var styles: [TranslationStyle]?
+    var selectedStyleID: String?
+    var allStyles: [TranslationStyle] { TranslationStyle.presets + (styles ?? []) }
+    var style: TranslationStyle { allStyles.first { $0.id == selectedStyleID } ?? TranslationStyle.presets[0] }
+
     struct LanguageRange: Codable, Equatable, Sendable {
         var source: String?
         var target: String?
@@ -61,6 +67,7 @@ struct LLMRules: Codable, Equatable, Sendable {
         var isRegex = false
         var caseSensitive = false
         var languages = LanguageRange()
+        var preserve: Bool?
     }
 
     struct ConditionRule: Codable, Equatable, Identifiable, Sendable {
@@ -70,6 +77,8 @@ struct LLMRules: Codable, Equatable, Sendable {
         var pattern = ""
         var prompt = ""
         var languages = LanguageRange()
+        var isRegex: Bool?
+        var caseSensitive: Bool?
     }
 
     enum Issue: LocalizedError, Equatable {
@@ -99,11 +108,18 @@ struct LLMRules: Codable, Equatable, Sendable {
         let terms: [Term]
         let global: String
         let conditions: [Condition]
+        var style = ""
+        var extra = ""
+        var generic = false
     }
 
     func compiled() throws -> Compiled {
         guard glossary.count + conditions.count <= Self.maxRules else { throw Issue.tooMany }
         try Self.validateField(globalPrompt, required: false)
+        for item in styles ?? [] {
+            try Self.validateField(item.name)
+            try Self.validateField(item.prompt)
+        }
         let terms = try glossary.map {
             try Self.compile($0)
         }
@@ -113,12 +129,12 @@ struct LLMRules: Codable, Equatable, Sendable {
         return Compiled(
             terms: glossaryEnabled ? terms.filter(\.rule.enabled) : [],
             global: globalEnabled ? globalPrompt.trimmingCharacters(in: .whitespacesAndNewlines) : "",
-            conditions: conditionsEnabled ? hints.filter(\.rule.enabled) : [])
+            conditions: conditionsEnabled ? hints.filter(\.rule.enabled) : [], style: style.prompt)
     }
 
     static func compile(_ rule: GlossaryRule) throws -> Compiled.Term {
         try validateField(rule.expression)
-        try validateField(rule.translation)
+        if rule.preserve != true { try validateField(rule.translation) }
         let regex = try rule.isRegex
             ? boundedRegex(rule.expression, caseSensitive: rule.caseSensitive)
             : NSRegularExpression(
@@ -130,7 +146,13 @@ struct LLMRules: Codable, Equatable, Sendable {
     static func compile(_ rule: ConditionRule) throws -> Compiled.Condition {
         try validateField(rule.name)
         try validateField(rule.prompt)
-        return try Compiled.Condition(rule: rule, regex: boundedRegex(rule.pattern, caseSensitive: true))
+        try validateField(rule.pattern)
+        let sensitive = rule.caseSensitive ?? true
+        let regex = try rule.isRegex == false
+            ? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: rule.pattern),
+                                  options: sensitive ? [] : [.caseInsensitive])
+            : boundedRegex(rule.pattern, caseSensitive: sensitive)
+        return Compiled.Condition(rule: rule, regex: regex)
     }
 
     private static func validateField(_ field: String, required: Bool = true) throws {
@@ -229,4 +251,19 @@ struct LLMRules: Codable, Equatable, Sendable {
             throw Issue.invalidRegex
         }
     }
+}
+
+struct TranslationStyle: Codable, Identifiable, Equatable, Sendable {
+    var id = UUID().uuidString
+    var name: String
+    var prompt: String
+
+    static let presets: [TranslationStyle] = [
+        .init(id: "default", name: "默认", prompt: ""),
+        .init(id: "natural", name: "自然", prompt: "用自然、地道的目标语言表达，按母语习惯调整语序，避免生硬直译。保持原文语气和完整信息。"),
+        .init(id: "formal", name: "书面", prompt: "采用正式、克制的现代书面语，像杂志上的深度报道。句子完整，衔接自然，避免口头禅和网络用语。"),
+        .init(id: "technical", name: "专业", prompt: "面向专业读者，采用行业报告的文风。术语准确、前后一致，明确动作主体和因果关系，保留数字与不确定性，措辞简洁。"),
+        .init(id: "casual", name: "口语", prompt: "像跟熟悉的朋友当面讲这件事一样，用自然的口语。多用短句和日常说法，少用书面套话，读起来像真人在说话。"),
+        .init(id: "concise", name: "简洁", prompt: "用精炼的短句表达，省去冗余措辞，完整保留每项事实、条件、数字和语气。")
+    ]
 }

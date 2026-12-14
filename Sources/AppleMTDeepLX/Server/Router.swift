@@ -12,9 +12,11 @@ final class Router: Sendable {
 
     private let table: [RouteKey: Handler]
     private let handler: DeepLXHandler
+    private let authGuard: AuthGuard
 
     init(handler: DeepLXHandler, authGuard: AuthGuard) {
         self.handler = handler
+        self.authGuard = authGuard
         self.table = [
             RouteKey(method: "POST", path: "/translate"): { request, monitor in
                 await handler.handleFreeTranslate(request, authGuard: authGuard, method: "Free", monitor: monitor)
@@ -32,7 +34,11 @@ final class Router: Sendable {
         ]
     }
 
-    func handle(_ request: HTTPRequest, monitor: StartDisconnectMonitoring? = nil) async -> HTTPResponse {
+    func handle(_ request: HTTPRequest, stream: ChatStream.Sink? = nil,
+                monitor: StartDisconnectMonitoring? = nil) async -> HTTPResponse {
+        if request.path == "/v1/models" || request.path == "/v1/chat/completions" {
+            return await handler.chat(request, auth: authGuard, sink: stream, monitor: monitor)
+        }
         if let route = table[RouteKey(method: request.method, path: request.path)] {
             return await route(request, monitor)
         }

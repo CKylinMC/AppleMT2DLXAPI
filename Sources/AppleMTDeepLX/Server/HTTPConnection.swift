@@ -28,6 +28,7 @@ final class HTTPConnection: @unchecked Sendable {
     private var readState = ReadState.open
     private var monitoringDisconnect = false
     private var closed = false
+    private var streaming = false
 
     init(
         connection: NWConnection,
@@ -151,7 +152,9 @@ final class HTTPConnection: @unchecked Sendable {
     private func handleRequest(_ request: HTTPRequest, keepAlive: Bool) {
         phase = .handling
         requestTask = Task { [router, weak self] in
-            let response = await router.handle(request) { [weak self] in
+            let response = await router.handle(request, stream: { [weak self] data in
+                self?.queue.async { [weak self] in self?.writeEvent(data, keepAlive: keepAlive) }
+            }) { [weak self] in
                 guard let self else { throw TranslationEngineError.timeout }
                 try await self.startDisconnectMonitoring()
             }
@@ -180,11 +183,37 @@ final class HTTPConnection: @unchecked Sendable {
         }
     }
 
+    /// 在首个有效增量到达前仍可返回普通 JSON 错误（排队超时、模型加载失败等）。
+    private func writeEvent(_ event: Data, keepAlive: Bool) {
+        guard !closed, phase == .handling, !event.isEmpty else { return }
+        var data = Data()
+        if !streaming {
+            streaming = true
+            let mode = keepAlive ? "keep-alive" : "close"
+            data.append(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: \(mode)\r\n\r\n".utf8))
+        }
+        data.append(Data("\(String(event.count, radix: 16))\r\n".utf8))
+        data.append(event)
+        data.append(Data("\r\n".utf8))
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            if error != nil { self?.teardown() }
+        })
+    }
+
     private func write(response: HTTPResponse, keepAlive: Bool) {
         guard !closed else { return }
+        let payload: Data
+        if streaming {
+            if response.status != 200 {
+                writeEvent(Data("data: ".utf8) + response.body + Data("\n\ndata: [DONE]\n\n".utf8), keepAlive: keepAlive)
+            }
+            payload = Data("0\r\n\r\n".utf8)
+            streaming = false
+        } else {
+            payload = response.serialized(keepAlive: keepAlive)
+        }
         phase = .writing
         monitoringDisconnect = false
-        let payload = response.serialized(keepAlive: keepAlive)
         connection.send(content: payload, completion: .contentProcessed { [weak self] error in
             guard let self, !self.closed else { return }
             if error != nil || !keepAlive {

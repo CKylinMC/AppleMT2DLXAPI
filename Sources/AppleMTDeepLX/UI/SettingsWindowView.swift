@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 设置窗口页面。
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case service, network, translation, language, autoLang, auth, general, about
+    case service, network, translation, chat, language, autoLang, auth, general, about
 
     var id: String { rawValue }
 
@@ -11,6 +11,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .service: "服务"
         case .network: "网络"
         case .translation: "翻译"
+        case .chat: "OpenAI 接口"
         case .language: "语言"
         case .autoLang: "自动语言"
         case .auth: "鉴权"
@@ -24,6 +25,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .service: "dot.radiowaves.left.and.right"
         case .network: "network"
         case .translation: "character.bubble"
+        case .chat: "bubble.left.and.text.bubble.right"
         case .language: "globe"
         case .autoLang: "arrow.triangle.2.circlepath"
         case .auth: "key"
@@ -36,15 +38,17 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 /// 设置窗口主视图：左侧边栏分页，侧栏底部显示纯文本版本号。
 struct SettingsWindowView: View {
     @Environment(AppState.self) private var appState
+    @Environment(SettingsWindowController.self) private var window
     @State private var selection: SettingsPage? = .service
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     private var pages: [SettingsPage] {
-        if appState.llm.selected == .apple { return SettingsPage.allCases }
+        if appState.llm.selected == .apple { return SettingsPage.allCases.filter { $0 != .chat } }
         return SettingsPage.allCases.filter { $0 != .language && $0 != .autoLang }
     }
 
     var body: some View {
+        @Bindable var window = window
         NavigationSplitView(columnVisibility: $columnVisibility) {
             List(pages, selection: $selection) { page in
                 pageLabel(page)
@@ -57,6 +61,9 @@ struct SettingsWindowView: View {
             }
         } detail: {
             SettingsView(page: selection ?? .service)
+        }
+        .sheet(isPresented: $window.showRules) {
+            LLMRulesEditor(controller: appState.llm, handler: appState.handler)
         }
         .onChange(of: pages) {
             if let selection, !pages.contains(selection) { self.selection = .translation }

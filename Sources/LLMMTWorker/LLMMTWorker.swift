@@ -8,6 +8,14 @@ import Tokenizers
 enum LLMMTWorker {
     static func main() async {
         guard CommandLine.arguments.count >= 2 else { return }
+        if CommandLine.arguments[1] == "--check-config" {
+            struct Config: Decodable { let model_type: String }
+            let data = FileHandle.standardInput.readDataToEndOfFile()
+            guard let config = try? JSONDecoder().decode(Config.self, from: data),
+                  await LLMModelFactory.shared.typeRegistry.contains(config.model_type, configuration: data)
+            else { exit(1) }
+            return
+        }
         let directory = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
         let reportTokenIDs = CommandLine.arguments.dropFirst(2).contains("--token-ids")
         let stdin = FileHandle.standardInput
@@ -32,32 +40,52 @@ enum LLMMTWorker {
                     model = active
                 }
                 let reply = try await active.perform(values: request) { context, request in
+                    let messages = request.messages ?? [ChatMessage(role: "user", content: request.prompt)]
                     let ids = try context.tokenizer.applyChatTemplate(
-                        messages: [["role": "user", "content": request.prompt]])
+                        messages: messages.map { ["role": $0.role, "content": $0.content] })
                     guard ids.count <= 4096 else { return LLMWorkerReply(stop: .inputTooLong) }
                     let eos = context.tokenizer.eosTokenId
                     let stream = try generateTokens(
                         input: LMInput(tokens: MLXArray(ids)),
                         parameters: GenerateParameters(
-                            maxTokens: request.maxTokens, temperature: request.greedy ? 0 : 0.7,
-                            topP: 0.6, topK: 20, repetitionPenalty: request.greedy ? nil : 1.05),
+                            maxTokens: request.maxTokens, temperature: request.temperature ?? (request.greedy ? 0 : 0.7),
+                            topP: request.topP ?? 0.6, topK: request.messages == nil ? 20 : 0,
+                            repetitionPenalty: request.greedy || request.messages != nil ? nil : 1.05),
                         context: context, includeStopToken: true)
                     var output: [Int] = []
                     var info: GenerateCompletionInfo?
+                    var decoder = context.tokenizer.makeStreamingDetokenizer()
+                    let streaming = request.stream == true
+                    func send(_ text: String?) throws {
+                        guard let text, !text.isEmpty else { return }
+                        let frame = LLMWorkerReply(stop: .end, delta: text)
+                        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(frame) + Data([10]))
+                    }
                     for await event in stream {
-                        if let token = event.token { output.append(token) }
+                        if let token = event.token {
+                            // 延后一枚，确保末尾的模型专用结束符不会进入增量输出。
+                            if streaming, let previous = output.last {
+                                decoder.append(token: previous)
+                                try send(decoder.next())
+                            }
+                            output.append(token)
+                        }
                         if let result = event.info { info = result }
                     }
                     let reason: LLMWorkerReply.Stop = switch info?.stopReason {
-                    case .stop where output.last == eos && eos != nil: .end
+                    case .stop where !output.isEmpty && (output.last == eos || output.last != context.tokenizer.unknownTokenId): .end
                     case .length: .limit
                     default: .failure
                     }
                     if reason == .end { output.removeLast() }
+                    if streaming {
+                        if reason == .limit, let last = output.last { decoder.append(token: last) }
+                        try send(decoder.finish())
+                    }
                     let speed = info.map { Double(output.count) / $0.generateTime }
                     return LLMWorkerReply(
                         text: context.tokenizer.decode(tokenIds: output, skipSpecialTokens: true),
-                        stop: reason, outputTokens: output.count,
+                        stop: reason, inputTokens: ids.count, outputTokens: output.count,
                         tokensPerSecond: speed?.isFinite == true ? speed : nil,
                         promptTokens: reportTokenIDs ? ids : nil)
                 }

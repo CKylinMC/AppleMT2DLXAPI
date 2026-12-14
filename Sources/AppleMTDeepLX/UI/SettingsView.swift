@@ -69,6 +69,8 @@ struct SettingsView: View {
                     } else {
                         LLMSettingsSections(controller: appState.llm, handler: appState.handler)
                     }
+                case .chat:
+                    chatSection
                 case .language:
                     languageSection
                 case .autoLang:
@@ -130,7 +132,7 @@ struct SettingsView: View {
                 Text("LLMMT").tag(TranslationBackend.llm)
             }
             .pickerStyle(.menu)
-            .disabled(!appState.llm.available || appState.llm.phase == .removing)
+            .disabled(!appState.llm.available || appState.llm.phase == .removing || appState.llm.replacing)
             if !appState.llm.available {
                 Text("LLMMT 适用于搭载 Apple 芯片的 Mac。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -287,6 +289,59 @@ struct SettingsView: View {
     /// 已勾选的语言数（空集语义为全部启用，此处仅展示勾选数）。
     private var enabledLanguageCount: Int {
         settings.enabledLanguages.count
+    }
+
+    @ViewBuilder private var chatSection: some View {
+        let url = "http://127.0.0.1:\(appState.activePort)/v1"
+        Section("OpenAI 兼容服务") {
+            Toggle("启用 Chat Completions", isOn: binding(\.chatEnabled))
+            LabeledContent("API Base URL") {
+                Text(url).textSelection(.enabled)
+                Button("复制") { copy(url) }
+            }
+            if !appState.isServiceRunning {
+                Text("请在「服务」页启动监听。").foregroundStyle(.secondary)
+            }
+            if settings.allowLAN && !settings.chatAuth {
+                Label("启用后，局域网设备可直接调用本机模型。", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+        }
+        Section("独立鉴权") {
+            Picker("鉴权方式", selection: Binding(get: { settings.chatAuth }, set: { enabled in
+                commit {
+                    if enabled && $0.chatKey.isEmpty { $0.chatKey = AppSettings.generateAPIKey() }
+                    $0.chatAuth = enabled
+                }
+            })) {
+                Text("无鉴权").tag(false)
+                Text("Bearer API Key").tag(true)
+            }
+            if settings.chatAuth {
+                HStack {
+                    SecureField("API Key", text: binding(\.chatKey))
+                    Button("生成") { commit { $0.chatKey = AppSettings.generateAPIKey() } }
+                    Button("复制") { copy(settings.chatKey) }
+                }
+                fieldError(.chatKey)
+            }
+        }
+        Section("可用模型") {
+            if appState.llm.exposed.isEmpty { Text("请先下载并验证模型。").foregroundStyle(.secondary) }
+            ForEach(appState.llm.exposed.flatMap(\.apiIDs), id: \.self) { id in
+                LabeledContent(id.hasSuffix(":translate") ? "规则翻译" : "原始推理") {
+                    Text(id).lineLimit(2).textSelection(.enabled)
+                    Button("复制") { copy(id) }
+                }
+            }
+            Text("使用 /v1/chat/completions，支持文本和流式响应。规则翻译读取最后一条用户消息，应用当前风格和术语。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     private var authSection: some View {

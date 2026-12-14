@@ -11,6 +11,7 @@ import SwiftUI
 @Observable
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     /// 窗口固定内容尺寸（侧栏 + 设置页）
+    var showRules = false
     private static let contentSize = NSSize(width: 780, height: 540)
 
     @ObservationIgnored private let appState: AppState

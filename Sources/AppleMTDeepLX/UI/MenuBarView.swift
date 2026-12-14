@@ -8,7 +8,26 @@ struct MenuBarView: View {
     @Environment(UpdaterAccess.self) private var updaterAccess
 
     var body: some View {
+        let llm = appState.llm
         statusItem
+        if llm.selected == .llm {
+            Text("\(llm.actual.rawValue) · \(llm.actual == .llm ? llm.current.name : "等待 LLMMT")")
+            Divider()
+            Menu("翻译风格") {
+                Picker("翻译风格", selection: Binding(get: { llm.rules.style.id }, set: llm.selectStyle)) {
+                    ForEach(llm.rules.allStyles) { style in Text(style.name).tag(style.id) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                .disabled(llm.ruleLoadIssue != nil)
+                Divider()
+                Button("管理风格…") {
+                    windowController.show()
+                    windowController.showRules = true
+                }
+            }
+            Divider()
+        }
 
         Button(appState.isServiceRunning ? "关闭服务" : "启动服务") {
             appState.toggleService()
@@ -20,6 +39,10 @@ struct MenuBarView: View {
 
         Button("清空队列") {
             appState.clearQueue()
+        }
+
+        if llm.selected == .llm {
+            Button("清空翻译缓存") { llm.cache.clear() }.disabled(llm.cache.count == 0 && !llm.cacheEnabled)
         }
 
         Button("重置计数") {
