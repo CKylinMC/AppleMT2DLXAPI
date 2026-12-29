@@ -133,5 +133,24 @@
                  length="14964533"
                  type="application/octet-stream" />
     </item>
+    <item>
+      <title>Version 2.1.0</title>
+      <pubDate>Tue, 29 Dec 2026 15:59:40 +0800</pubDate>
+      <description><![CDATA[
+<p><b>翻译风格与术语保护</b></p>
+<ul><li>在菜单栏或设置中切换默认、自然、书面、专业、口语、简洁六种风格，也可以保存自己的风格提示词。</li><li>在翻译规则中预览命中内容、查看实际提示词，保存前即可试译。术语选择「保留原文」后，可保留 Agent、agents 等写法的大小写和单复数。</li></ul>
+<p><b>本地模型与翻译缓存</b></p>
+<ul><li>LLMMT 改为手动下载模型。升级后继续使用 2.0.0 已下载的 Hy-MT3。可在模型浏览器中查找、下载和切换兼容的 MLX 文本模型。</li><li>DeepLX 的 LLMMT 翻译默认使用 64 MiB 内存缓存，相同请求的成功结果保留两小时。更改风格、规则或默认模型后自动失效，也可从菜单栏清空。</li></ul>
+<p><b>可选的 OpenAI 兼容服务</b></p>
+<ul><li>在设置中开启后，可通过 /v1/models 和 /v1/chat/completions 调用已验证的模型。支持流式输出；在模型 ID 后加 :translate 即可应用翻译规则。</li><li>服务默认关闭，与 DeepLX 共用监听地址和端口，API Key 单独设置。开放局域网访问时建议启用鉴权。</li></ul>
+<p>需要 macOS 26.0 或更高版本。LLMMT 需要 Apple 芯片，Intel Mac 可继续使用 AppleMT。</p>
+]]></description>
+      <enclosure url="https://github.com/CKylinMC/AppleMT2DLXAPI/releases/download/v2.1.0/AppleMTDeepLX-2.1.0.zip"
+                 sparkle:version="13"
+                 sparkle:shortVersionString="2.1.0"
+                 sparkle:edSignature="si2NezH30nCSQegCMT2ZfBqJ7vHD0ziYQHH3QA0dFkZwIwJiZsaguEk224G8dzmqy8POYRyTyEC3oXR4Z4pKCw=="
+                 length="15775404"
+                 type="application/octet-stream" />
+    </item>
   </channel>
 </rss>
